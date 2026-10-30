@@ -183,6 +183,47 @@ describe('a run', () => {
     expect(reads).toBe(2)
   })
 
+  test('maxAgeMs leaves a result alone once a later step has finished on it', async () => {
+    let time = 1000
+    let reads = 0
+    const block = deferred()
+    const definition = once('aged', async (ctx) => {
+      await ctx.step('read', { onResume: 'repeat', maxAgeMs: 100 }, () => {
+        reads += 1
+      })
+      await ctx.step('middle', { onResume: 'repeat' }, () => 1)
+      await ctx.step('after', { onResume: 'repeat' }, () => block.promise)
+    })
+    const store = memoryStore()
+    const table = createLockTable()
+    const common = { store, bus: null, writeRetryMs: noRetry, now: () => time }
+    const first = engine([definition], { ...common, locks: table.locksFor('first') })
+    const { id } = await first.start('aged', {})
+    while ((await store.get(id))?.run.currentStep?.key !== 'after') await Bun.sleep(1)
+    first.close()
+    table.kill('first')
+    time += 500
+    block.resolve()
+    const second = engine([definition], { ...common, locks: table.locksFor('second') })
+    await second.settled()
+    expect((await store.get(id))?.run.status).toBe('completed')
+    expect(reads).toBe(1)
+  })
+
+  test('wait with ended sees a run through waiting', async () => {
+    let wallet: string | null = null
+    const runs = engine([once('needs', async (ctx) => ctx.need('wallet'))], {
+      resources: { wallet: () => wallet },
+    })
+    const { id } = await runs.start('needs', {})
+    const ended = runs.wait(id, { ended: true })
+    await runs.wait(id)
+    await runs.settled()
+    wallet = '0xabc'
+    await runs.nudge('wallet')
+    expect((await ended).status).toBe('completed')
+  })
+
   test('refuses an unknown kind and a bad input before anything runs', async () => {
     const runs = engine([once('plain', async () => 1)])
     await expect(runs.start('missing', {})).rejects.toThrow('No run kind')

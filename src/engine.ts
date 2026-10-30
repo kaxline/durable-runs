@@ -231,8 +231,11 @@ export class Runs {
     return found ? this.decode(runId, found.run.output) : undefined
   }
 
-  /** Resolves when the run stops being `pending` or `running`, in this tab or another. */
-  wait(runId: string): Promise<RunRow> {
+  /**
+   * Resolves when the run stops being `pending` or `running`, in this tab or another. With `ended`,
+   * it also waits out `waiting`.
+   */
+  wait(runId: string, options: { ended?: boolean } = {}): Promise<RunRow> {
     return new Promise((resolve, reject) => {
       const check = () => {
         this.store
@@ -241,7 +244,7 @@ export class Runs {
             if (!found) {
               unsubscribe()
               reject(new Error(`No run ${runId}`))
-            } else if (found.run.status !== 'pending' && found.run.status !== 'running') {
+            } else if (options.ended ? !isLive(found.run.status) : !this.moving(found.run)) {
               unsubscribe()
               resolve(found.run)
             }
@@ -251,6 +254,10 @@ export class Runs {
       const unsubscribe = this.subscribe(check)
       check()
     })
+  }
+
+  private moving(run: RunRow): boolean {
+    return run.status === 'pending' || run.status === 'running'
   }
 
   /** Try again: re-enters a failed run, or re-asks a reconcile that couldn't tell. */
@@ -614,7 +621,7 @@ export class Runs {
     execution.seen.add(key)
 
     const row = execution.steps.get(key)
-    if (row?.status === 'completed' && !this.expired(row, options)) {
+    if (row?.status === 'completed' && !this.expired(execution, row, options)) {
       return (await this.decode(execution.runId, row.result)) as T
     }
 
@@ -652,9 +659,14 @@ export class Runs {
     }
   }
 
-  private expired(row: StepRow, options: StepOptions<unknown>): boolean {
+  /** Once a later step has finished on this result, nothing needs it fresh. */
+  private expired(execution: Execution, row: StepRow, options: StepOptions<any>): boolean {
     if (options.maxAgeMs === undefined) return false
-    return this.now() - (row.finishedAt ?? row.startedAt) > options.maxAgeMs
+    const finishedAt = row.finishedAt ?? row.startedAt
+    if (this.now() - finishedAt <= options.maxAgeMs) return false
+    return ![...execution.steps.values()].some(
+      (step) => step.key !== row.key && step.status === 'completed' && step.startedAt >= finishedAt,
+    )
   }
 
   /** What to do about a step that has an unfinished or failed attempt. Returns a result to skip the body. */

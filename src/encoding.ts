@@ -32,7 +32,7 @@ async function encodeInner(
   ancestors: object[],
   path: string,
 ): Promise<Encoded> {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value as Encoded
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new RunValueError(`${path} is ${value}, which a run can't store`)
     return value
