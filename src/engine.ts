@@ -1,0 +1,858 @@
+import { decodeValue, encodeValue } from './encoding'
+import { createLockTable, webLocks } from './locks'
+import { memoryStore } from './stores/memory'
+import type {
+  Encoded,
+  ErrorRow,
+  Held,
+  OnResume,
+  RunBus,
+  RunBusMessage,
+  RunChange,
+  RunContext,
+  RunDefinition,
+  RunEvent,
+  RunFilter,
+  RunLocks,
+  RunRow,
+  RunStatus,
+  RunStore,
+  RunView,
+  StartOptions,
+  StepOptions,
+  StepRow,
+  StepScope,
+} from './types'
+import { isLive } from './types'
+
+const DAY_MS = 24 * 60 * 60 * 1000
+const COMPLETED_KEEP_MS = DAY_MS
+const FAILED_KEEP_MS = 7 * DAY_MS
+const PRUNE_EVERY_MS = 60 * 60 * 1000
+/** Losing a `completed` write means the body runs again, so that one retries for longer. */
+const WRITE_RETRY_MS = [50]
+const COMPLETED_WRITE_RETRY_MS = [50, 250, 1000, 4000]
+
+export type CreateRunsOptions = {
+  store: RunStore
+  definitions: RunDefinition[]
+  /** Each returns the resource, or null when there isn't one yet. Never journaled. */
+  resources?: Record<string, () => unknown>
+  /** Runs outside the current scope are left alone. */
+  scope?: () => string
+  redactKeys?: string[]
+  onEvent?: (event: RunEvent) => void
+  /** Part of lock and channel names. */
+  namespace?: string
+  locks?: RunLocks
+  /** `null` for no cross-tab nudges. */
+  bus?: RunBus | null
+  now?: () => number
+  writeRetryMs?: { default: number[]; completed: number[] }
+}
+
+export function defineRun<I, O>(definition: RunDefinition<I, O>): RunDefinition<I, O> {
+  return definition
+}
+
+function broadcastBus(name: string): RunBus | null {
+  if (typeof BroadcastChannel === 'undefined') return null
+  const channel = new BroadcastChannel(name)
+  return {
+    post: (message) => channel.postMessage(message),
+    subscribe: (listener) => {
+      const handler = (event: MessageEvent<RunBusMessage>) => listener(event.data)
+      channel.addEventListener('message', handler)
+      return () => channel.removeEventListener('message', handler)
+    },
+    close: () => channel.close(),
+  }
+}
+
+/** Thrown through the run's function to end an execution; `Execution.halt` says why. */
+class Halt extends Error {}
+
+type HaltReason =
+  /** The row already says what happened: `waiting` or `interrupted`. */
+  | { kind: 'recorded' }
+  /** Another claim took the run. This execution ends without touching it. */
+  | { kind: 'stale' }
+  | { kind: 'stopped' }
+  | { kind: 'step-failed'; step: string; error: ErrorRow }
+  | { kind: 'store'; error: unknown }
+
+type Execution = {
+  runId: string
+  claim: number
+  abort: AbortController
+  steps: Map<string, StepRow>
+  seen: Set<string>
+  halt?: HaltReason
+  done: Promise<void>
+}
+
+function errorRow(err: unknown): ErrorRow {
+  if (err instanceof Error) return { name: err.name, message: err.message }
+  return { name: 'Error', message: String(err) }
+}
+
+function delay(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve()
+    const timer = setTimeout(resolve, ms)
+    signal?.addEventListener('abort', () => {
+      clearTimeout(timer)
+      resolve()
+    })
+  })
+}
+
+export function createRuns(options: CreateRunsOptions) {
+  return new Runs(options)
+}
+
+export class Runs {
+  private store: RunStore
+  private definitions = new Map<string, RunDefinition>()
+  private resources: Record<string, () => unknown>
+  private scope: () => string
+  private redact: ReadonlySet<string>
+  private emit: (event: RunEvent) => void
+  private namespace: string
+  private locks: RunLocks
+  private bus: RunBus | null
+  private now: () => number
+  private retryMs: { default: number[]; completed: number[] }
+
+  private executions = new Map<string, Execution>()
+  private starting = new Map<string, Promise<void>>()
+  private waiters = new Map<string, AbortController>()
+  private listeners = new Set<() => void>()
+  private views: RunView[] = []
+  private refreshing: Promise<void> | null = null
+  private refreshAgain = false
+  private sweeping: Promise<void> | null = null
+  private sweepAgain = false
+  private lastPrune = 0
+  private closed = false
+  private unsubscribeBus: (() => void) | undefined
+  private removeVisibility: (() => void) | undefined
+
+  /** Resolves once the store is open and the first sweep has run. It never rejects. */
+  readonly ready: Promise<void>
+
+  constructor(options: CreateRunsOptions) {
+    this.store = options.store
+    for (const definition of options.definitions) this.definitions.set(definition.kind, definition)
+    this.resources = options.resources ?? {}
+    this.scope = options.scope ?? (() => '')
+    this.redact = new Set(options.redactKeys ?? [])
+    this.emit = (event) => {
+      try {
+        options.onEvent?.(event)
+      } catch {
+        /* A reporter's failure isn't the run's */
+      }
+    }
+    this.namespace = options.namespace ?? 'default'
+    this.now = options.now ?? Date.now
+    this.retryMs = options.writeRetryMs ?? { default: WRITE_RETRY_MS, completed: COMPLETED_WRITE_RETRY_MS }
+
+    const manager = typeof navigator !== 'undefined' ? navigator.locks : undefined
+    this.locks =
+      options.locks ?? (manager ? webLocks(manager) : createLockTable({ exclusive: false }).locksFor('tab'))
+    if (!this.locks.exclusive) this.emit({ type: 'locks.unavailable' })
+
+    this.bus = options.bus === undefined ? broadcastBus(`runs:${this.namespace}`) : options.bus
+    this.unsubscribeBus = this.bus?.subscribe((message) => this.onBus(message))
+
+    if (typeof document !== 'undefined') {
+      const onVisible = () => {
+        if (document.visibilityState === 'visible') void this.sweep()
+      }
+      document.addEventListener('visibilitychange', onVisible)
+      this.removeVisibility = () => document.removeEventListener('visibilitychange', onVisible)
+    }
+
+    this.ready = this.start_()
+  }
+
+  private async start_(): Promise<void> {
+    try {
+      await this.store.open()
+      if (!this.store.durable) this.emit({ type: 'store.unavailable' })
+    } catch (error) {
+      this.emit({ type: 'store.unavailable', error })
+      this.store = memoryStore()
+    }
+    await this.sweep()
+  }
+
+  /* ---------------------------------------------------------------- the host API */
+
+  async start(kind: string, input: unknown, options: StartOptions = {}): Promise<RunRow> {
+    await this.ready
+    const definition = this.definitions.get(kind)
+    if (!definition) throw new Error(`No run kind ${kind}`)
+    const id = crypto.randomUUID()
+    const now = this.now()
+    const row: RunRow = {
+      format: 1,
+      id,
+      kind,
+      version: definition.version,
+      status: 'pending',
+      claim: 0,
+      scope: this.scope(),
+      subjects: options.subjects ?? [],
+      ...(options.dedupeKey !== undefined ? { dedupeKey: options.dedupeKey } : {}),
+      input: await this.encode(id, input),
+      createdAt: now,
+      updatedAt: now,
+    }
+    const created = await this.store.create(row)
+    this.changed()
+    if (created.id === id) this.launch(id, {})
+    return created
+  }
+
+  async list(filter: RunFilter = {}): Promise<RunView[]> {
+    const rows = await this.store.list({ scope: this.scope(), ...filter })
+    return this.toViews(rows)
+  }
+
+  async get(runId: string): Promise<{ run: RunRow; steps: StepRow[] } | null> {
+    return this.store.get(runId)
+  }
+
+  /** The output of a finished run, decoded. */
+  async output(runId: string): Promise<unknown> {
+    const found = await this.store.get(runId)
+    return found ? this.decode(runId, found.run.output) : undefined
+  }
+
+  /** Resolves when the run stops being `pending` or `running`, in this tab or another. */
+  wait(runId: string): Promise<RunRow> {
+    return new Promise((resolve, reject) => {
+      const check = () => {
+        this.store
+          .get(runId)
+          .then((found) => {
+            if (!found) {
+              unsubscribe()
+              reject(new Error(`No run ${runId}`))
+            } else if (found.run.status !== 'pending' && found.run.status !== 'running') {
+              unsubscribe()
+              resolve(found.run)
+            }
+          })
+          .catch(() => {})
+      }
+      const unsubscribe = this.subscribe(check)
+      check()
+    })
+  }
+
+  /** Try again: re-enters a failed run, or re-asks a reconcile that couldn't tell. */
+  async retry(runId: string): Promise<void> {
+    await this.executions.get(runId)?.done
+    const found = await this.store.get(runId)
+    if (!found) return
+    const { status } = found.run
+    if (status === 'failed' || status === 'waiting') this.launch(runId, { force: true })
+  }
+
+  async stop(runId: string): Promise<void> {
+    const here = this.executions.get(runId)
+    if (here) {
+      here.abort.abort()
+      return
+    }
+    if (!(await this.endIdleRun(runId, 'stopped'))) this.bus?.post({ type: 'stop', runId })
+  }
+
+  /** The author gives up on a run that's waiting or failed. */
+  async abandon(runId: string): Promise<void> {
+    await this.endIdleRun(runId, 'interrupted', ['waiting', 'failed'])
+  }
+
+  async dismiss(runId: string): Promise<void> {
+    const found = await this.store.get(runId)
+    if (!found || isLive(found.run.status)) return
+    const { claim } = found.run
+    if (!(await this.store.claim(runId, claim))) return
+    await this.store.write(runId, claim + 1, { run: { dismissedAt: this.now(), updatedAt: found.run.updatedAt } })
+    this.changed()
+  }
+
+  /** A resource has arrived: resumes the runs waiting on it. */
+  async nudge(resource: string): Promise<void> {
+    const rows = await this.store.list({ live: true, scope: this.scope() })
+    for (const run of rows) {
+      if (run.status !== 'waiting' || run.waitingFor !== resource) continue
+      // A run that has just parked is still letting go of its lock.
+      await this.executions.get(run.id)?.done
+      this.launch(run.id, { force: true })
+    }
+  }
+
+  /** The last known runs of the current scope, for `useSyncExternalStore`. */
+  snapshot = (): RunView[] => this.views
+
+  subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener)
+    return () => {
+      this.listeners.delete(listener)
+    }
+  }
+
+  /** Resolves when nothing is executing in this tab. */
+  async settled(): Promise<void> {
+    await this.ready
+    while (this.executions.size > 0 || this.starting.size > 0 || this.sweeping) {
+      await Promise.allSettled([
+        ...[...this.executions.values()].map((execution) => execution.done),
+        ...this.starting.values(),
+        ...(this.sweeping ? [this.sweeping] : []),
+      ])
+    }
+    await this.refreshing
+  }
+
+  close(): void {
+    this.closed = true
+    for (const waiter of this.waiters.values()) waiter.abort()
+    this.waiters.clear()
+    this.unsubscribeBus?.()
+    this.removeVisibility?.()
+    this.bus?.close?.()
+  }
+
+  /* ---------------------------------------------------------------- finding work */
+
+  /** Claims every in-scope live run with a free lock, and queues behind the ones held elsewhere. */
+  sweep(): Promise<void> {
+    if (this.sweeping) {
+      this.sweepAgain = true
+      return this.sweeping
+    }
+    this.sweeping = this.sweepOnce()
+      .catch((error) => this.emit({ type: 'restore.failed', error }))
+      .finally(() => {
+        this.sweeping = null
+        if (this.sweepAgain && !this.closed) {
+          this.sweepAgain = false
+          void this.sweep()
+        }
+      })
+    return this.sweeping
+  }
+
+  private async sweepOnce(): Promise<void> {
+    if (this.closed) return
+    const rows = await this.store.list({ live: true, scope: this.scope() })
+    for (const run of rows) {
+      if (run.status === 'waiting') {
+        if (run.waitingFor && (await this.hasResource(run.waitingFor))) this.launch(run.id, { force: true })
+        continue
+      }
+      this.launch(run.id, {})
+    }
+    await this.prune()
+    // Not `changed`: another tab's sweep answers a nudge, and two would nudge each other forever.
+    this.refresh()
+  }
+
+  private async hasResource(name: string): Promise<boolean> {
+    const provide = this.resources[name]
+    if (!provide) return false
+    try {
+      return (await provide()) != null
+    } catch {
+      return false
+    }
+  }
+
+  private async prune(): Promise<void> {
+    const now = this.now()
+    if (now - this.lastPrune < PRUNE_EVERY_MS) return
+    this.lastPrune = now
+    await this.store
+      .prune({ terminal: now - COMPLETED_KEEP_MS, failed: now - FAILED_KEEP_MS })
+      .catch((error) => this.emit({ type: 'prune.failed', error }))
+  }
+
+  private lockName(runId: string): string {
+    return `runs:${this.namespace}:${runId}`
+  }
+
+  /** On the grant the holder has gone: this tab takes the run over, even while it's hidden. */
+  private queueForLock(runId: string): void {
+    if (this.closed || this.waiters.has(runId)) return
+    const waiter = new AbortController()
+    this.waiters.set(runId, waiter)
+    this.locks
+      .wait(this.lockName(runId), waiter.signal)
+      .then((held) => {
+        this.waiters.delete(runId)
+        if (held) this.launch(runId, { held })
+      })
+      .catch((error) => {
+        this.waiters.delete(runId)
+        this.emit({ type: 'restore.failed', runId, error })
+      })
+  }
+
+  private onBus(message: RunBusMessage): void {
+    if (message.type === 'stop') {
+      this.executions.get(message.runId)?.abort.abort()
+      return
+    }
+    this.refresh()
+    void this.sweep()
+  }
+
+  /* ---------------------------------------------------------------- one execution */
+
+  private launch(runId: string, how: { held?: Held; force?: boolean }): void {
+    if (this.closed || this.executions.has(runId) || this.starting.has(runId)) {
+      how.held?.release()
+      return
+    }
+    const begun = this.begin(runId, how)
+      .catch((error) => this.emit({ type: 'restore.failed', runId, error }))
+      .finally(() => {
+        this.starting.delete(runId)
+      })
+    this.starting.set(runId, begun)
+  }
+
+  private async begin(runId: string, how: { held?: Held; force?: boolean }): Promise<void> {
+    const held = how.held ?? (await this.locks.tryHold(this.lockName(runId)))
+    if (!held) {
+      this.queueForLock(runId)
+      return
+    }
+    let handedOver = false
+    try {
+      const found = await this.store.get(runId)
+      if (!found || !this.mayRun(found.run, how.force ?? false)) return
+      const definition = this.definitions.get(found.run.kind)
+      if (!definition) {
+        this.emit({ type: 'run.unknown_kind', runId })
+        return
+      }
+      if (found.run.version > definition.version) {
+        // An old bundle in a stale tab: the run belongs to a newer one.
+        this.emit({ type: 'run.newer_version', runId })
+        return
+      }
+      const claim = found.run.claim + 1
+      if (!(await this.store.claim(runId, found.run.claim))) return
+
+      const execution: Execution = {
+        runId,
+        claim,
+        abort: new AbortController(),
+        steps: new Map(found.steps.map((step) => [step.key, step])),
+        seen: new Set(),
+        done: Promise.resolve(),
+      }
+      execution.done = this.drive(execution, definition, found.run)
+        .catch((error) => this.emit({ type: 'store.write_failed', runId, error }))
+        .finally(() => {
+          this.executions.delete(runId)
+          held.release()
+          this.changed()
+        })
+      this.executions.set(runId, execution)
+      handedOver = true
+    } finally {
+      if (!handedOver) held.release()
+    }
+  }
+
+  private mayRun(run: RunRow, force: boolean): boolean {
+    if (run.scope !== this.scope()) return false
+    if (run.status === 'pending' || run.status === 'running') return true
+    if (force) return run.status === 'waiting' || run.status === 'failed'
+    return false
+  }
+
+  private async drive(execution: Execution, definition: RunDefinition, stored: RunRow): Promise<void> {
+    const { runId } = execution
+    try {
+      if (stored.version < definition.version) {
+        const steps = [...execution.steps.values()]
+        if (!(await definition.migrate?.(stored, steps))) {
+          await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
+          this.emit({ type: 'run.finished', runId, status: 'interrupted' })
+          return
+        }
+      }
+      await this.commit(execution, {
+        run: this.patch({
+          status: 'running',
+          version: definition.version,
+          waitingFor: null,
+          failedStep: null,
+          error: null,
+        }),
+      })
+      this.emit({ type: 'run.started', runId })
+
+      const input = await this.decode(runId, stored.input)
+      const output = await definition.run(this.contextFor(execution), input)
+      if (execution.halt) throw new Halt()
+      this.throwIfStopped(execution)
+      const encoded = await this.encode(runId, output)
+      await this.commit(
+        execution,
+        { run: this.patch({ status: 'completed', currentStep: null, ...(encoded !== undefined ? { output: encoded } : {}) }) },
+        this.retryMs.completed,
+      )
+      this.emit({ type: 'run.finished', runId, status: 'completed' })
+    } catch (error) {
+      await this.conclude(execution, error)
+    }
+  }
+
+  /** Writes how an execution ended. Definitions can swallow a throw; `halt` can't be swallowed. */
+  private async conclude(execution: Execution, error: unknown): Promise<void> {
+    const { runId } = execution
+    const halt = execution.halt
+    if (halt?.kind === 'stale' || halt?.kind === 'recorded') return
+    if (halt?.kind === 'store') {
+      this.emit({ type: 'store.write_failed', runId, error: halt.error })
+      return
+    }
+    let run: Partial<RunRow>
+    if (halt?.kind === 'stopped') {
+      run = { status: 'stopped', currentStep: null }
+    } else if (halt?.kind === 'step-failed') {
+      run = { status: 'failed', currentStep: null, failedStep: halt.step, error: halt.error }
+    } else {
+      run = { status: 'failed', currentStep: null, failedStep: null, error: errorRow(error) }
+    }
+    try {
+      await this.commit(execution, { run: this.patch(run) })
+      this.emit({ type: 'run.finished', runId, status: run.status as RunStatus })
+    } catch {
+      if (execution.halt?.kind === 'store') {
+        this.emit({ type: 'store.write_failed', runId, error: execution.halt.error })
+      }
+    }
+  }
+
+  private patch(run: Partial<RunRow>): Partial<RunRow> {
+    return { ...run, updatedAt: this.now() }
+  }
+
+  /** A refused write ends the execution quietly; a store that keeps failing leaves the row to a sweep. */
+  private async commit(execution: Execution, change: RunChange, retryMs = this.retryMs.default): Promise<void> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const written = await this.store.write(execution.runId, execution.claim, change)
+        if (!written) {
+          execution.halt = { kind: 'stale' }
+          throw new Halt()
+        }
+        this.changed()
+        return
+      } catch (error) {
+        if (error instanceof Halt) throw error
+        if (attempt >= retryMs.length) {
+          execution.halt = { kind: 'store', error }
+          throw new Halt()
+        }
+        await delay(retryMs[attempt]!)
+      }
+    }
+  }
+
+  private throwIfStopped(execution: Execution): void {
+    if (execution.halt) throw new Halt()
+    if (!execution.abort.signal.aborted) return
+    execution.halt = { kind: 'stopped' }
+    throw new Halt()
+  }
+
+  private async park(execution: Execution, waitingFor: string, step?: string): Promise<never> {
+    await this.commit(execution, { run: this.patch({ status: 'waiting', waitingFor, currentStep: null }) })
+    this.emit({ type: 'run.parked', runId: execution.runId, step })
+    execution.halt = { kind: 'recorded' }
+    throw new Halt()
+  }
+
+  private contextFor(execution: Execution): RunContext {
+    const ctx: RunContext = {
+      runId: execution.runId,
+      signal: execution.abort.signal,
+      step: (key, options, body) => this.step(execution, ctx, key, options, body),
+      need: async <T>(resource: string) => {
+        this.throwIfStopped(execution)
+        const provide = this.resources[resource]
+        if (!provide) throw new Error(`No resource ${resource}`)
+        const value = await provide()
+        if (value != null) return value as T
+        return this.park(execution, resource)
+      },
+    }
+    return ctx
+  }
+
+  private async step<T>(
+    execution: Execution,
+    ctx: RunContext,
+    key: string,
+    options: StepOptions<T>,
+    body: (scope: StepScope) => Promise<T> | T,
+  ): Promise<T> {
+    this.throwIfStopped(execution)
+    if (execution.seen.has(key)) throw new Error(`Step ${key} ran twice in one run`)
+    execution.seen.add(key)
+
+    const row = execution.steps.get(key)
+    if (row?.status === 'completed' && !this.expired(row, options)) {
+      return (await this.decode(execution.runId, row.result)) as T
+    }
+
+    if (row && row.status !== 'completed') {
+      const settled = await this.settleUnfinished<T>(execution, ctx, row, options.onResume)
+      if (settled) return settled.result
+    }
+
+    if (typeof options.onResume === 'object' && !this.locks.exclusive) {
+      return this.park(execution, 'locks', key)
+    }
+
+    let retriesLeft = options.onResume === 'stop' ? 0 : (options.retry?.attempts ?? 0)
+    let backoffMs = options.retry?.backoffMs ?? 0
+    for (;;) {
+      const outcome = await this.attempt(execution, key, body)
+      if ('result' in outcome) return outcome.result
+      const { error } = outcome
+      if (execution.abort.signal.aborted) {
+        execution.halt = { kind: 'stopped' }
+        throw new Halt()
+      }
+      if (retriesLeft <= 0 || !(options.retry?.when?.(error) ?? true)) {
+        execution.halt = { kind: 'step-failed', step: key, error: errorRow(error) }
+        throw new Halt()
+      }
+      retriesLeft -= 1
+      await delay(backoffMs, execution.abort.signal)
+      backoffMs *= 2
+      this.throwIfStopped(execution)
+      // A failed attempt says nothing about whether the effect landed, so it goes through onResume.
+      const failed = execution.steps.get(key)!
+      const settled = await this.settleUnfinished<T>(execution, ctx, failed, options.onResume)
+      if (settled) return settled.result
+    }
+  }
+
+  private expired(row: StepRow, options: StepOptions<unknown>): boolean {
+    if (options.maxAgeMs === undefined) return false
+    return this.now() - (row.finishedAt ?? row.startedAt) > options.maxAgeMs
+  }
+
+  /** What to do about a step that has an unfinished or failed attempt. Returns a result to skip the body. */
+  private async settleUnfinished<T>(
+    execution: Execution,
+    ctx: RunContext,
+    row: StepRow,
+    onResume: OnResume<T>,
+  ): Promise<{ result: T } | null> {
+    if (onResume === 'repeat') return null
+    if (onResume === 'stop') {
+      // A failure the body reported leaves Try again to the author; a cut-off attempt can't be repeated.
+      if (row.status === 'failed') return null
+      await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
+      this.emit({ type: 'run.finished', runId: execution.runId, step: row.key, status: 'interrupted' })
+      execution.halt = { kind: 'recorded' }
+      throw new Halt()
+    }
+
+    const checkpoints = await this.decodeAll(execution.runId, row.checkpoints)
+    let answer
+    try {
+      answer = await onResume.reconcile(checkpoints, ctx)
+    } catch (error) {
+      if (error instanceof Halt) throw error
+      // A reconcile that couldn't run can't say the effect didn't happen.
+      execution.halt = { kind: 'step-failed', step: row.key, error: errorRow(error) }
+      throw new Halt()
+    }
+    if (answer.happened === 'unknown') return this.park(execution, 'answer', row.key)
+    if (answer.happened === false) return null
+    const finished: StepRow = {
+      key: row.key,
+      status: 'completed',
+      attempt: row.attempt,
+      result: await this.encodeStep(execution, row, answer.result),
+      checkpoints: row.checkpoints,
+      startedAt: row.startedAt,
+      finishedAt: this.now(),
+    }
+    await this.commit(execution, { step: finished, run: this.patch({ currentStep: null }) }, this.retryMs.completed)
+    execution.steps.set(row.key, finished)
+    return { result: answer.result }
+  }
+
+  private async encodeStep(execution: Execution, row: StepRow, value: unknown): Promise<Encoded | undefined> {
+    try {
+      return await this.encode(execution.runId, value)
+    } catch (error) {
+      execution.halt = { kind: 'step-failed', step: row.key, error: errorRow(error) }
+      throw new Halt()
+    }
+  }
+
+  private async attempt<T>(
+    execution: Execution,
+    key: string,
+    body: (scope: StepScope) => Promise<T> | T,
+  ): Promise<{ result: T } | { error: unknown }> {
+    const previous = execution.steps.get(key)
+    const attempt = (previous?.attempt ?? 0) + 1
+    const startedAt = this.now()
+    const started: StepRow = {
+      key,
+      status: 'started',
+      attempt,
+      checkpoints: previous?.checkpoints ?? [],
+      startedAt,
+    }
+    await this.commit(execution, {
+      step: started,
+      run: this.patch({ currentStep: { key, attempt, startedAt } }),
+    })
+    execution.steps.set(key, started)
+
+    const checkpoints = await this.decodeAll(execution.runId, started.checkpoints)
+    const scope: StepScope = {
+      key: `${execution.runId}:${key}`,
+      attempt,
+      signal: execution.abort.signal,
+      checkpoints,
+      checkpoint: async (fact) => {
+        const encoded = (await this.encode(execution.runId, fact)) ?? null
+        const current = execution.steps.get(key)!
+        const next = { ...current, checkpoints: [...current.checkpoints, encoded] }
+        await this.commit(execution, { step: next, run: this.patch({}) })
+        execution.steps.set(key, next)
+        checkpoints.push(fact)
+      },
+    }
+
+    let result: T
+    try {
+      result = await body(scope)
+    } catch (error) {
+      if (error instanceof Halt) throw error
+      const failed: StepRow = {
+        ...execution.steps.get(key)!,
+        status: 'failed',
+        error: errorRow(error),
+        finishedAt: this.now(),
+      }
+      await this.commit(execution, { step: failed, run: this.patch({}) })
+      execution.steps.set(key, failed)
+      return { error }
+    }
+
+    const current = execution.steps.get(key)!
+    const encoded = await this.encodeStep(execution, current, result)
+    const finished: StepRow = {
+      ...current,
+      status: 'completed',
+      ...(encoded !== undefined ? { result: encoded } : {}),
+      finishedAt: this.now(),
+    }
+    await this.commit(execution, { step: finished, run: this.patch({ currentStep: null }) }, this.retryMs.completed)
+    execution.steps.set(key, finished)
+    return { result }
+  }
+
+  /* ---------------------------------------------------------------- idle runs */
+
+  /** Ends a run nobody is executing. False if another tab holds it. */
+  private async endIdleRun(runId: string, status: RunStatus, from?: RunStatus[]): Promise<boolean> {
+    const held = await this.locks.tryHold(this.lockName(runId))
+    if (!held) return false
+    try {
+      const found = await this.store.get(runId)
+      if (!found) return true
+      const allowed = from ? from.includes(found.run.status) : isLive(found.run.status)
+      if (!allowed) return true
+      const { claim } = found.run
+      if (!(await this.store.claim(runId, claim))) return true
+      await this.store.write(runId, claim + 1, {
+        run: this.patch({ status, currentStep: null, waitingFor: null }),
+      })
+      this.changed()
+      return true
+    } finally {
+      held.release()
+    }
+  }
+
+  /* ---------------------------------------------------------------- values and views */
+
+  private encode(runId: string, value: unknown): Promise<Encoded | undefined> {
+    return encodeValue(value, {
+      redact: this.redact,
+      putBlob: async (blob) => {
+        const id = crypto.randomUUID()
+        await this.store.putBlob(runId, id, blob)
+        return id
+      },
+    })
+  }
+
+  private decode(runId: string, value: Encoded | undefined): Promise<unknown> {
+    return decodeValue(value, (id) => this.store.getBlob(runId, id))
+  }
+
+  private decodeAll(runId: string, values: Encoded[]): Promise<unknown[]> {
+    return Promise.all(values.map((value) => this.decode(runId, value)))
+  }
+
+  private async toViews(rows: RunRow[]): Promise<RunView[]> {
+    const held = await this.locks.heldNames().catch(() => new Set<string>())
+    return rows
+      .map((run): RunView => {
+        if (this.executions.has(run.id)) return { ...run, heldBy: 'here' }
+        return { ...run, heldBy: held.has(this.lockName(run.id)) ? 'other-tab' : 'none' }
+      })
+      .sort((a, b) => b.createdAt - a.createdAt)
+  }
+
+  /** Tells this tab's readers and the other tabs that something moved. */
+  private changed(): void {
+    this.bus?.post({ type: 'changed' })
+    this.refresh()
+  }
+
+  private refresh(): void {
+    if (this.refreshing) {
+      this.refreshAgain = true
+      return
+    }
+    this.refreshing = this.store
+      .list({ scope: this.scope() })
+      .then((rows) => this.toViews(rows))
+      .then((views) => {
+        this.views = views
+        for (const listener of this.listeners) listener()
+      })
+      .catch(() => {})
+      .finally(() => {
+        this.refreshing = null
+        if (this.refreshAgain) {
+          this.refreshAgain = false
+          this.refresh()
+        }
+      })
+  }
+}

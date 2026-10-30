@@ -1,0 +1,799 @@
+import { describe, expect, test } from 'bun:test'
+import { createRuns, defineRun, type CreateRunsOptions } from '../src/engine'
+import { createLockTable } from '../src/locks'
+import { memoryStore } from '../src/stores/memory'
+import { crashMatrix, EffectLedger } from '../src/testing'
+import type { RunBus, RunBusMessage, RunDefinition, RunEvent, RunStore } from '../src/types'
+import { threeStepRun } from './fixtures'
+
+const noRetry = { default: [], completed: [] }
+
+function engine(definitions: RunDefinition[], overrides: Partial<CreateRunsOptions> = {}) {
+  return createRuns({
+    store: memoryStore(),
+    definitions,
+    bus: null,
+    locks: createLockTable().locksFor('tab'),
+    writeRetryMs: noRetry,
+    ...overrides,
+  })
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void
+  let reject!: (error: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+const once = (kind: string, body: RunDefinition['run'], version = 1) => defineRun({ kind, version, run: body })
+
+describe('a run', () => {
+  test('returns its output and journals each step', async () => {
+    const runs = engine([
+      once('two', async (ctx, input: { n: number }) => {
+        const a = await ctx.step('a', { onResume: 'repeat' }, () => input.n + 1)
+        return ctx.step('b', { onResume: 'repeat' }, () => a * 2)
+      }),
+    ])
+    const { id } = await runs.start('two', { n: 1 })
+    const end = await runs.wait(id)
+    expect(end.status).toBe('completed')
+    expect(await runs.output(id)).toBe(4)
+    const found = await runs.get(id)
+    expect(found?.steps.map((step) => [step.key, step.status])).toEqual([
+      ['a', 'completed'],
+      ['b', 'completed'],
+    ])
+  })
+
+  test('a step key is the same on every attempt', async () => {
+    const keys: string[] = []
+    const runs = engine([
+      once('flaky', async (ctx) =>
+        ctx.step(
+          'flaky',
+          { onResume: 'repeat', retry: { attempts: 2, backoffMs: 1 } },
+          (step) => {
+            keys.push(step.key)
+            if (step.attempt < 3) throw new Error('not yet')
+            return step.attempt
+          },
+        ),
+      ),
+    ])
+    const { id } = await runs.start('flaky', {})
+    await runs.wait(id)
+    expect(await runs.output(id)).toBe(3)
+    expect(new Set(keys)).toEqual(new Set([`${id}:flaky`]))
+    expect(keys).toHaveLength(3)
+  })
+
+  test('retry stops at `when` and fails the run, and Try again resumes from that step', async () => {
+    let calls = 0
+    let healed = false
+    const before: string[] = []
+    const runs = engine([
+      once('fails', async (ctx) => {
+        await ctx.step('first', { onResume: 'repeat' }, () => {
+          before.push('first')
+        })
+        return ctx.step(
+          'second',
+          { onResume: 'repeat', retry: { attempts: 5, backoffMs: 1, when: () => false } },
+          () => {
+            calls += 1
+            if (!healed) throw new Error('no')
+            return 'ok'
+          },
+        )
+      }),
+    ])
+    const { id } = await runs.start('fails', {})
+    const failed = await runs.wait(id)
+    expect(failed.status).toBe('failed')
+    expect(failed.failedStep).toBe('second')
+    expect(failed.error?.message).toBe('no')
+    expect(calls).toBe(1)
+
+    healed = true
+    await runs.retry(id)
+    await runs.settled()
+    expect((await runs.get(id))?.run.status).toBe('completed')
+    expect(before).toEqual(['first'])
+    expect((await runs.get(id))?.run.error).toBeNull()
+  })
+
+  test('a throw outside a step fails the run', async () => {
+    const runs = engine([
+      once('throws', async () => {
+        throw new Error('between steps')
+      }),
+    ])
+    const { id } = await runs.start('throws', {})
+    const end = await runs.wait(id)
+    expect(end.status).toBe('failed')
+    expect(end.failedStep).toBeNull()
+  })
+
+  test('a definition that swallows a halt can’t finish the run', async () => {
+    const runs = engine(
+      [
+        once('swallows', async (ctx) => {
+          await ctx.need('wallet').catch(() => {})
+          return 'carried on'
+        }),
+      ],
+      { resources: { wallet: () => null } },
+    )
+    const { id } = await runs.start('swallows', {})
+    expect((await runs.wait(id)).status).toBe('waiting')
+  })
+
+  test('refuses a step key used twice in one run, as a failure', async () => {
+    const runs = engine([
+      once('twice', async (ctx) => {
+        await ctx.step('same', { onResume: 'repeat' }, () => 1)
+        await ctx.step('same', { onResume: 'repeat' }, () => 2)
+      }),
+    ])
+    const { id } = await runs.start('twice', {})
+    expect((await runs.wait(id)).error?.message).toContain('ran twice')
+  })
+
+  test('maxAgeMs reruns an old result on resume, and a fresh one is reused', async () => {
+    let time = 1000
+    let reads = 0
+    const block = deferred()
+    const definition = once('aged', async (ctx) => {
+      await ctx.step('read', { onResume: 'repeat', maxAgeMs: 100 }, () => {
+        reads += 1
+      })
+      await ctx.step('after', { onResume: 'repeat' }, () => block.promise)
+    })
+    const store = memoryStore()
+    const table = createLockTable()
+    const common = { store, bus: null, writeRetryMs: noRetry, now: () => time }
+    const first = engine([definition], { ...common, locks: table.locksFor('first') })
+    const { id } = await first.start('aged', {})
+    while ((await store.get(id))?.run.currentStep?.key !== 'after') await Bun.sleep(1)
+    first.close()
+    table.kill('first')
+
+    time += 50
+    const second = engine([definition], { ...common, locks: table.locksFor('second') })
+    await second.ready
+    const afterAttempt = async () => (await store.get(id))?.steps.find((step) => step.key === 'after')?.attempt
+    while ((await afterAttempt()) !== 2) await Bun.sleep(1)
+    expect(reads).toBe(1)
+    second.close()
+    table.kill('second')
+
+    time += 200
+    const third = engine([definition], { ...common, locks: table.locksFor('third') })
+    await third.ready
+    while ((await afterAttempt()) !== 3) await Bun.sleep(1)
+    block.resolve()
+    await first.settled()
+    await second.settled()
+    await third.settled()
+    expect(reads).toBe(2)
+  })
+
+  test('refuses an unknown kind and a bad input before anything runs', async () => {
+    const runs = engine([once('plain', async () => 1)])
+    await expect(runs.start('missing', {})).rejects.toThrow('No run kind')
+    await expect(runs.start('plain', { fn: () => 1 })).rejects.toThrow('function')
+    expect(await runs.list()).toHaveLength(0)
+  })
+
+  test('dedupeKey returns the live run instead of starting another', async () => {
+    const block = deferred()
+    let starts = 0
+    const runs = engine([
+      once('clip', async () => {
+        starts += 1
+        await block.promise
+      }),
+    ])
+    const first = await runs.start('clip', {}, { dedupeKey: 'clip-1', subjects: ['clip-1'] })
+    const second = await runs.start('clip', {}, { dedupeKey: 'clip-1' })
+    expect(second.id).toBe(first.id)
+    block.resolve()
+    await runs.settled()
+    expect(starts).toBe(1)
+    expect((await runs.list({ subject: 'clip-1' })).map((run) => run.id)).toEqual([first.id])
+  })
+
+  test('redacted keys never reach the store, and a File survives a resume', async () => {
+    const store = memoryStore()
+    const block = deferred()
+    const seen: string[] = []
+    const definition = once('file', async (ctx, input: { file: File; token?: string }) => {
+      seen.push(await input.file.text())
+      expect(input.token).toBeUndefined()
+      await ctx.step('wait', { onResume: 'repeat' }, () => block.promise)
+    })
+    const table = createLockTable()
+    const first = engine([definition], {
+      store,
+      redactKeys: ['token'],
+      locks: table.locksFor('first'),
+    })
+    const { id } = await first.start('file', { file: new File(['bytes'], 'a.txt'), token: 'secret' })
+    while ((await store.get(id))?.run.status !== 'running') await Bun.sleep(1)
+    expect(JSON.stringify(await store.get(id))).not.toContain('secret')
+    first.close()
+    table.kill('first')
+    const second = engine([definition], { store, locks: table.locksFor('second') })
+    block.resolve()
+    await second.settled()
+    await first.settled()
+    expect(seen).toEqual(['bytes', 'bytes'])
+  })
+})
+
+describe('onResume', () => {
+  const crashAfterStart = (body: RunDefinition['run']) => {
+    const store = memoryStore()
+    const table = createLockTable()
+    const definition = once('resumes', body)
+    return { store, table, definition }
+  }
+
+  /** Leaves a run as a dead tab would: the step started, with nobody executing it. */
+  async function orphan(definition: RunDefinition, store: RunStore, table: ReturnType<typeof createLockTable>) {
+    const first = engine([definition], { store, locks: table.locksFor('first') })
+    const { id } = await first.start(definition.kind, {})
+    while (!(await store.get(id))?.steps.some((step) => step.status === 'started')) await Bun.sleep(1)
+    first.close()
+    table.kill('first')
+    return id
+  }
+
+  test("'stop' interrupts a step that was cut off", async () => {
+    const never = deferred()
+    let attempts = 0
+    const { store, table, definition } = crashAfterStart(async (ctx) => {
+      await ctx.step('charge', { onResume: 'stop' }, () => {
+        attempts += 1
+        return never.promise
+      })
+    })
+    const id = await orphan(definition, store, table)
+    const second = engine([definition], { store, locks: table.locksFor('second') })
+    await second.ready
+    const end = await second.wait(id)
+    expect(end.status).toBe('interrupted')
+    expect(attempts).toBe(1)
+  })
+
+  test('reconcile answering unknown parks the run and sends nothing; Try again asks again', async () => {
+    const never = deferred()
+    let attempts = 0
+    let answer: 'unknown' | true = 'unknown'
+    const { store, table, definition } = crashAfterStart(async (ctx) =>
+      ctx.step(
+        'send',
+        {
+          onResume: {
+            reconcile: async () => (answer === true ? { happened: true, result: 'found' } : { happened: 'unknown' }),
+          },
+        },
+        () => {
+          attempts += 1
+          return never.promise
+        },
+      ),
+    )
+    const id = await orphan(definition, store, table)
+    const second = engine([definition], { store, locks: table.locksFor('second') })
+    await second.ready
+    const parked = await second.wait(id)
+    expect(parked.status).toBe('waiting')
+    expect(parked.waitingFor).toBe('answer')
+    expect(attempts).toBe(1)
+
+    answer = true
+    await second.retry(id)
+    await second.settled()
+    expect((await second.get(id))?.run.status).toBe('completed')
+    expect(await second.output(id)).toBe('found')
+    expect(attempts).toBe(1)
+  })
+
+  test('a thrown reconcile fails the run and never repeats the effect', async () => {
+    const never = deferred()
+    let attempts = 0
+    const { store, table, definition } = crashAfterStart(async (ctx) =>
+      ctx.step(
+        'send',
+        {
+          onResume: {
+            reconcile: async () => {
+              throw new Error('offline')
+            },
+          },
+        },
+        () => {
+          attempts += 1
+          return never.promise
+        },
+      ),
+    )
+    const id = await orphan(definition, store, table)
+    const second = engine([definition], { store, locks: table.locksFor('second') })
+    await second.ready
+    expect((await second.wait(id)).status).toBe('failed')
+    expect(attempts).toBe(1)
+  })
+
+  test('a thrown body goes through reconcile before a retry repeats it', async () => {
+    const hits: string[] = []
+    const runs = engine([
+      once('lost-receipt', async (ctx) =>
+        ctx.step(
+          'send',
+          {
+            onResume: {
+              reconcile: async (checkpoints) => {
+                hits.push('reconcile')
+                return checkpoints.length > 0 ? { happened: true, result: checkpoints[0] } : { happened: false }
+              },
+            },
+            retry: { attempts: 3, backoffMs: 1 },
+          },
+          async (step) => {
+            hits.push('send')
+            await step.checkpoint('hash')
+            throw new Error('receipt timed out')
+          },
+        ),
+      ),
+    ])
+    const { id } = await runs.start('lost-receipt', {})
+    const end = await runs.wait(id)
+    expect(end.status).toBe('completed')
+    expect(hits).toEqual(['send', 'reconcile'])
+    expect(await runs.output(id)).toBe('hash')
+  })
+
+  test('checkpoints survive into the next attempt', async () => {
+    const never = deferred()
+    const { store, table, definition } = crashAfterStart(async (ctx) =>
+      ctx.step(
+        'send',
+        {
+          onResume: {
+            reconcile: async (checkpoints) => ({ happened: true, result: checkpoints }),
+          },
+        },
+        async (step) => {
+          await step.checkpoint({ hash: 1n })
+          return never.promise
+        },
+      ),
+    )
+    const first = engine([definition], { store, locks: table.locksFor('first') })
+    const { id } = await first.start(definition.kind, {})
+    while (!(await store.get(id))?.steps[0]?.checkpoints.length) await Bun.sleep(1)
+    first.close()
+    table.kill('first')
+    const second = engine([definition], { store, locks: table.locksFor('second') })
+    await second.settled()
+    expect(await second.output(id)).toEqual([{ hash: 1n }])
+  })
+})
+
+describe('waiting', () => {
+  test('need parks without a lock, and a nudge replays from the top', async () => {
+    let wallet: string | null = null
+    let reads = 0
+    const table = createLockTable()
+    const locks = table.locksFor('tab')
+    const runs = engine(
+      [
+        once('needs', async (ctx) => {
+          await ctx.step('read', { onResume: 'repeat' }, () => {
+            reads += 1
+          })
+          return ctx.need<string>('wallet')
+        }),
+      ],
+      { resources: { wallet: () => wallet }, locks },
+    )
+    const { id } = await runs.start('needs', {})
+    const parked = await runs.wait(id)
+    expect(parked.waitingFor).toBe('wallet')
+    await runs.settled()
+    expect(await locks.heldNames()).toEqual(new Set())
+
+    await runs.nudge('wallet')
+    await runs.settled()
+    expect((await runs.get(id))?.run.status).toBe('waiting')
+
+    wallet = '0xabc'
+    await runs.nudge('wallet')
+    await runs.settled()
+    expect(await runs.output(id)).toBe('0xabc')
+    expect(reads).toBe(1)
+    expect((await runs.get(id))?.run.waitingFor).toBeNull()
+  })
+
+  test('a sweep resumes a waiting run whose resource has arrived', async () => {
+    let wallet: string | null = null
+    const runs = engine([once('needs', async (ctx) => ctx.need('wallet'))], {
+      resources: { wallet: () => wallet },
+    })
+    const { id } = await runs.start('needs', {})
+    await runs.wait(id)
+    await runs.settled()
+    wallet = '0xabc'
+    await runs.sweep()
+    await runs.settled()
+    expect((await runs.get(id))?.run.status).toBe('completed')
+  })
+
+  test('abandon ends a waiting run as interrupted', async () => {
+    const runs = engine([once('needs', async (ctx) => ctx.need('wallet'))], {
+      resources: { wallet: () => null },
+    })
+    const { id } = await runs.start('needs', {})
+    await runs.wait(id)
+    await runs.settled()
+    await runs.abandon(id)
+    expect((await runs.get(id))?.run.status).toBe('interrupted')
+  })
+})
+
+describe('Stop', () => {
+  test('waits for the step in flight, keeps its result, and writes stopped', async () => {
+    const release = deferred()
+    let later = false
+    const runs = engine([
+      once('stops', async (ctx) => {
+        await ctx.step('inflight', { onResume: 'repeat' }, async (step) => {
+          await release.promise
+          return step.signal.aborted
+        })
+        await ctx.step('later', { onResume: 'repeat' }, () => {
+          later = true
+        })
+      }),
+    ])
+    const { id } = await runs.start('stops', {})
+    while ((await runs.get(id))?.run.currentStep?.key !== 'inflight') await Bun.sleep(1)
+    await runs.stop(id)
+    expect((await runs.get(id))?.run.status).toBe('running')
+    release.resolve()
+    await runs.settled()
+    const found = await runs.get(id)
+    expect(found?.run.status).toBe('stopped')
+    expect(found?.steps[0]?.status).toBe('completed')
+    expect(later).toBe(false)
+  })
+
+  test('a step that aborts on the signal doesn’t count as failed', async () => {
+    const runs = engine([
+      once('aborts', async (ctx) =>
+        ctx.step('wait', { onResume: 'repeat', retry: { attempts: 3, backoffMs: 1 } }, (step) =>
+          new Promise((_resolve, reject) => {
+            step.signal.addEventListener('abort', () => reject(new Error('aborted')))
+          }),
+        ),
+      ),
+    ])
+    const { id } = await runs.start('aborts', {})
+    while (!(await runs.get(id))?.run.currentStep) await Bun.sleep(1)
+    await runs.stop(id)
+    await runs.settled()
+    expect((await runs.get(id))?.run.status).toBe('stopped')
+  })
+
+  test('stops a parked run directly', async () => {
+    const runs = engine([once('needs', async (ctx) => ctx.need('wallet'))], {
+      resources: { wallet: () => null },
+    })
+    const { id } = await runs.start('needs', {})
+    await runs.wait(id)
+    await runs.settled()
+    await runs.stop(id)
+    expect((await runs.get(id))?.run.status).toBe('stopped')
+  })
+
+  test('reaches a run held by another tab through the bus', async () => {
+    const release = deferred()
+    const store = memoryStore()
+    const table = createLockTable()
+    const hub = busHub()
+    const definition = once('stops', async (ctx) => {
+      await ctx.step('inflight', { onResume: 'repeat' }, () => release.promise)
+      await ctx.step('later', { onResume: 'repeat' }, () => 1)
+    })
+    const owner = engine([definition], { store, locks: table.locksFor('owner'), bus: hub.bus() })
+    const other = engine([definition], { store, locks: table.locksFor('other'), bus: hub.bus() })
+    const { id } = await owner.start('stops', {})
+    while (!(await store.get(id))?.run.currentStep) await Bun.sleep(1)
+    await other.stop(id)
+    release.resolve()
+    await owner.settled()
+    expect((await store.get(id))?.run.status).toBe('stopped')
+    other.close()
+  })
+})
+
+function busHub() {
+  const members = new Set<{ listener?: (message: RunBusMessage) => void }>()
+  return {
+    bus(): RunBus {
+      const member: { listener?: (message: RunBusMessage) => void } = {}
+      members.add(member)
+      return {
+        post: (message) => {
+          for (const other of members) if (other !== member) other.listener?.(message)
+        },
+        subscribe: (listener) => {
+          member.listener = listener
+          return () => {
+            member.listener = undefined
+          }
+        },
+      }
+    },
+  }
+}
+
+describe('tabs', () => {
+  test('a stale claim ends the old execution without touching the run', async () => {
+    const release = deferred()
+    const store = memoryStore()
+    const definition = once('stale', async (ctx) => {
+      await ctx.step('slow', { onResume: 'repeat' }, () => release.promise)
+      return 'old'
+    })
+    // Separate lock tables: the second engine gets in as a frozen tab's successor would.
+    const first = engine([definition], { store, locks: createLockTable().locksFor('first') })
+    const { id } = await first.start('stale', {})
+    while (!(await store.get(id))?.run.currentStep) await Bun.sleep(1)
+
+    const found = (await store.get(id))!
+    expect(await store.claim(id, found.run.claim)).toBe(true)
+    await store.write(id, found.run.claim + 1, { run: { status: 'stopped' } })
+    release.resolve()
+    await first.settled()
+    const after = (await store.get(id))!
+    expect(after.run.status).toBe('stopped')
+    expect(after.steps[0]?.status).toBe('started')
+  })
+
+  test('a second tab takes a run over the moment its holder dies', async () => {
+    const never = deferred()
+    const store = memoryStore()
+    const table = createLockTable()
+    let tab = 'first'
+    const definition = once('takeover', async (ctx) => {
+      await ctx.step('read', { onResume: 'repeat' }, () => (tab === 'first' ? never.promise : 'read'))
+      return tab
+    })
+    const first = engine([definition], { store, locks: table.locksFor('first') })
+    const { id } = await first.start('takeover', {})
+    while (!(await store.get(id))?.run.currentStep) await Bun.sleep(1)
+
+    const second = engine([definition], { store, locks: table.locksFor('second') })
+    await second.ready
+    expect((await second.list()).find((run) => run.id === id)?.heldBy).toBe('other-tab')
+    expect((await first.list()).find((run) => run.id === id)?.heldBy).toBe('here')
+
+    tab = 'second'
+    first.close()
+    table.kill('first')
+    expect((await second.wait(id)).status).toBe('completed')
+    expect(await second.output(id)).toBe('second')
+  })
+
+  test('a run with no holder shows as such', async () => {
+    const store = memoryStore()
+    const runs = engine([], { store })
+    await runs.ready
+    await store.create({
+      format: 1, id: 'orphan', kind: 'gone', version: 1, status: 'running', claim: 0,
+      scope: '', subjects: [], createdAt: 1, updatedAt: 1,
+    })
+    expect((await runs.list())[0]?.heldBy).toBe('none')
+  })
+
+  test('a run outside the scope is left alone', async () => {
+    const store = memoryStore()
+    let scope = 'one'
+    let wallet: string | null = null
+    const definition = once('scoped', async (ctx) => ctx.need('wallet'))
+    const runs = engine([definition], {
+      store,
+      scope: () => scope,
+      resources: { wallet: () => wallet },
+    })
+    const { id } = await runs.start('scoped', {})
+    await runs.wait(id)
+    await runs.settled()
+
+    scope = 'two'
+    wallet = '0xabc'
+    await runs.sweep()
+    await runs.nudge('wallet')
+    await runs.settled()
+    expect((await store.get(id))?.run.status).toBe('waiting')
+    expect(await runs.list()).toHaveLength(0)
+
+    scope = 'one'
+    await runs.sweep()
+    await runs.settled()
+    expect((await store.get(id))?.run.status).toBe('completed')
+  })
+
+  test('without exclusive locks a reconcile step parks instead of starting', async () => {
+    let attempts = 0
+    const events: RunEvent[] = []
+    const runs = engine(
+      [
+        once('risky', async (ctx) =>
+          ctx.step('send', { onResume: { reconcile: async () => ({ happened: false }) } }, () => {
+            attempts += 1
+          }),
+        ),
+      ],
+      { locks: createLockTable({ exclusive: false }).locksFor('tab'), onEvent: (event) => events.push(event) },
+    )
+    const { id } = await runs.start('risky', {})
+    const end = await runs.wait(id)
+    expect(end.waitingFor).toBe('locks')
+    expect(attempts).toBe(0)
+    expect(events.map((event) => event.type)).toContain('locks.unavailable')
+  })
+})
+
+describe('versions', () => {
+  const seeded = async (version: number, store: RunStore) => {
+    await store.create({
+      format: 1, id: 'run', kind: 'versioned', version, status: 'running', claim: 0,
+      scope: '', subjects: [], createdAt: 1, updatedAt: 1,
+    })
+  }
+
+  test('an older run is interrupted without a migrate', async () => {
+    const store = memoryStore()
+    await seeded(1, store)
+    const runs = engine([once('versioned', async () => 'ran', 2)], { store })
+    await runs.settled()
+    expect((await store.get('run'))?.run.status).toBe('interrupted')
+  })
+
+  test('migrate lets an older run finish on the new version', async () => {
+    const store = memoryStore()
+    await seeded(1, store)
+    const definition = { ...once('versioned', async () => 'ran', 2), migrate: () => true }
+    const runs = engine([definition], { store })
+    await runs.settled()
+    const found = await store.get('run')
+    expect(found?.run.status).toBe('completed')
+    expect(found?.run.version).toBe(2)
+  })
+
+  test('a newer run is left alone by an old bundle', async () => {
+    const store = memoryStore()
+    await seeded(3, store)
+    const events: RunEvent[] = []
+    const runs = engine([once('versioned', async () => 'ran', 2)], {
+      store,
+      onEvent: (event) => events.push(event),
+    })
+    await runs.settled()
+    expect((await store.get('run'))?.run.status).toBe('running')
+    expect(events.map((event) => event.type)).toContain('run.newer_version')
+  })
+})
+
+describe('storage failures', () => {
+  test('a store that won’t open falls back to memory and says so', async () => {
+    const events: RunEvent[] = []
+    const broken = { ...memoryStore(), durable: true, open: () => Promise.reject(new Error('blocked')) }
+    const runs = engine([once('plain', async () => 1)], { store: broken, onEvent: (event) => events.push(event) })
+    const { id } = await runs.start('plain', {})
+    expect((await runs.wait(id)).status).toBe('completed')
+    expect(events.map((event) => event.type)).toContain('store.unavailable')
+  })
+
+  test('a failed restore is reported', async () => {
+    const events: RunEvent[] = []
+    const broken = { ...memoryStore(), durable: true, list: () => Promise.reject(new Error('corrupt')) }
+    const runs = engine([], { store: broken, onEvent: (event) => events.push(event) })
+    await runs.ready
+    expect(events.map((event) => event.type)).toContain('restore.failed')
+  })
+
+  test('the completed write retries for longer than the started write', async () => {
+    const inner = memoryStore()
+    let failures = 2
+    const flaky: RunStore = {
+      ...inner,
+      durable: true,
+      write: async (id, claim, change) => {
+        if (change.step?.status === 'completed' && failures > 0) {
+          failures -= 1
+          throw new Error('busy')
+        }
+        return inner.write(id, claim, change)
+      },
+    }
+    const runs = engine([once('steps', async (ctx) => ctx.step('a', { onResume: 'repeat' }, () => 1))], {
+      store: flaky,
+      writeRetryMs: { default: [], completed: [1, 1] },
+    })
+    const { id } = await runs.start('steps', {})
+    expect((await runs.wait(id)).status).toBe('completed')
+  })
+})
+
+describe('the crash matrix', () => {
+  test('passes on a run with each safe onResume', async () => {
+    const cases = await crashMatrix(threeStepRun)
+    const labels = cases.map((entry) => entry.label)
+    expect(labels).toContain('before send:started')
+    expect(labels).toContain('after send:checkpoint')
+    expect(labels).toContain('before send:completed')
+    expect(labels).toContain('after run:completed')
+  })
+
+  test('catches a double effect', async () => {
+    const naive = {
+      ...threeStepRun,
+      definition: (ledger: EffectLedger) =>
+        defineRun({
+          kind: 'naive',
+          version: 1,
+          run: async (ctx) =>
+            ctx.step('send', { onResume: 'repeat' }, (step) => {
+              ledger.hit('send', step.key)
+            }),
+        }),
+    }
+    await expect(crashMatrix(naive)).rejects.toThrow('send landed 2 times')
+  })
+
+  test('a stop step ends clean or interrupted, and its effect never repeats', async () => {
+    const cases = await crashMatrix({
+      definition: (ledger) =>
+        defineRun({
+          kind: 'stop-step',
+          version: 1,
+          run: async (ctx) =>
+            ctx.step('send', { onResume: 'stop' }, (step) => {
+              ledger.hit('send', step.key)
+            }),
+        }),
+      input: {},
+      exactlyOnce: ['send'],
+      acceptEnd: (end) => end.run.status === 'interrupted',
+    })
+    expect(cases.length).toBeGreaterThan(0)
+  })
+
+  test('a reconcile that answers unknown ends waiting and never repeats', async () => {
+    await crashMatrix({
+      definition: (ledger) =>
+        defineRun({
+          kind: 'unknown-step',
+          version: 1,
+          run: async (ctx) =>
+            ctx.step('send', { onResume: { reconcile: async () => ({ happened: 'unknown' }) } }, (step) => {
+              ledger.hit('send', step.key)
+            }),
+        }),
+      input: {},
+      exactlyOnce: ['send'],
+      acceptEnd: (end) => end.run.waitingFor === 'answer',
+    })
+  })
+})

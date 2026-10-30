@@ -1,0 +1,24 @@
+{
+  "name": "@permapress/runs",
+  "private": true,
+  "version": "0.0.1",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./memory": "./src/stores/memory.ts",
+    "./dexie": "./src/stores/dexie.ts",
+    "./react": "./src/react.ts",
+    "./testing": "./src/testing/index.ts"
+  },
+  "peerDependencies": {
+    "dexie": "^4.4.6",
+    "react": "^19.0.0"
+  },
+  "peerDependenciesMeta": {
+    "dexie": { "optional": true },
+    "react": { "optional": true }
+  },
+  "devDependencies": {
+    "fake-indexeddb": "^6.0.0"
+  }
+}

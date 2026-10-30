@@ -1,0 +1,179 @@
+/** Plain JSON. Core encodes every value before a store sees it, so any backend can keep it as text. */
+export type Encoded = null | boolean | number | string | Encoded[] | { [key: string]: Encoded }
+
+export type RunStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting'
+  | 'completed'
+  | 'failed'
+  | 'interrupted'
+  | 'stopped'
+
+export const LIVE_STATUSES: readonly RunStatus[] = ['pending', 'running', 'waiting']
+
+export function isLive(status: RunStatus): boolean {
+  return LIVE_STATUSES.includes(status)
+}
+
+export type ErrorRow = { name: string; message: string }
+
+export type RunRow = {
+  /** Row format, for a store's migrations. */
+  format: 1
+  id: string
+  kind: string
+  version: number
+  status: RunStatus
+  /** Incremented by every claim; a write made under an older claim is refused. */
+  claim: number
+  scope: string
+  subjects: string[]
+  dedupeKey?: string
+  input?: Encoded
+  output?: Encoded
+  /** The resource a `waiting` run needs, or `answer` when a reconcile couldn't tell. */
+  waitingFor?: string | null
+  currentStep?: { key: string; attempt: number; startedAt: number } | null
+  failedStep?: string | null
+  error?: ErrorRow | null
+  dismissedAt?: number | null
+  createdAt: number
+  updatedAt: number
+}
+
+export type StepRow = {
+  key: string
+  status: 'started' | 'completed' | 'failed'
+  attempt: number
+  result?: Encoded
+  checkpoints: Encoded[]
+  error?: ErrorRow
+  startedAt: number
+  finishedAt?: number
+}
+
+export type RunFilter = {
+  live?: boolean
+  kind?: string
+  scope?: string
+  subject?: string
+}
+
+export type RunChange = { run?: Partial<RunRow>; step?: StepRow }
+
+/**
+ * What a backend must provide. It asks for no general transactions and no query language, so it
+ * fits a key-value store, SQL or an append-only file. `./testing` holds the promises as checks.
+ */
+export interface RunStore {
+  readonly durable: boolean
+  open(): Promise<void>
+  /** Inserts, or returns the live row with the same `kind` and `dedupeKey`. */
+  create(run: RunRow): Promise<RunRow>
+  /** Compare-and-set: moves `claim` from `expected` to `expected + 1`. */
+  claim(runId: string, expected: number): Promise<boolean>
+  /** All or nothing, refused when `claim` is stale, resolved once it would survive a tab crash. */
+  write(runId: string, claim: number, change: RunChange): Promise<boolean>
+  get(runId: string): Promise<{ run: RunRow; steps: StepRow[] } | null>
+  list(filter: RunFilter): Promise<RunRow[]>
+  putBlob(runId: string, blobId: string, blob: Blob): Promise<void>
+  getBlob(runId: string, blobId: string): Promise<Blob | null>
+  /** Removes runs last updated before the cutoffs with their steps and blobs, and older orphan blobs. */
+  prune(before: { terminal: number; failed: number }): Promise<void>
+  close?(): void
+}
+
+export type ReconcileAnswer<T> =
+  | { happened: true; result: T }
+  | { happened: false }
+  | { happened: 'unknown' }
+
+export type OnResume<T> =
+  | 'repeat'
+  | 'stop'
+  | { reconcile: (checkpoints: unknown[], ctx: RunContext) => Promise<ReconcileAnswer<T>> }
+
+export type StepRetry = {
+  attempts: number
+  backoffMs: number
+  when?: (err: unknown) => boolean
+}
+
+export type StepOptions<T> = {
+  onResume: OnResume<T>
+  /** A completed step older than this runs again. */
+  maxAgeMs?: number
+  retry?: StepRetry
+}
+
+export type StepScope = {
+  /** `${runId}:${stepKey}`, the same on every attempt. */
+  key: string
+  attempt: number
+  signal: AbortSignal
+  /** Commits a fact and resolves once it's durable. */
+  checkpoint: (fact: unknown) => Promise<void>
+  /** What earlier attempts and this one committed. */
+  checkpoints: unknown[]
+}
+
+export type RunContext = {
+  runId: string
+  signal: AbortSignal
+  step: <T>(key: string, options: StepOptions<T>, body: (scope: StepScope) => Promise<T> | T) => Promise<T>
+  /** A resource, or parks the run as `waiting` until the host nudges it. */
+  need: <T = unknown>(resource: string) => Promise<T>
+}
+
+export type RunDefinition<I = any, O = any> = {
+  kind: string
+  version: number
+  run: (ctx: RunContext, input: I) => Promise<O>
+  /** Says whether a run journaled by an older version fits this one. Without it, it's interrupted. */
+  migrate?: (run: RunRow, steps: StepRow[]) => boolean | Promise<boolean>
+}
+
+export type Held = { release: () => void }
+
+export interface RunLocks {
+  /** False when the platform can't keep two tabs out of one run. */
+  readonly exclusive: boolean
+  tryHold: (name: string) => Promise<Held | null>
+  /** Queues for the lock. Resolves null if `signal` aborts first. */
+  wait: (name: string, signal: AbortSignal) => Promise<Held | null>
+  /** Names held by anyone, this tab included. */
+  heldNames: () => Promise<Set<string>>
+}
+
+export type RunBusMessage = { type: 'changed' } | { type: 'stop'; runId: string }
+
+export interface RunBus {
+  post: (message: RunBusMessage) => void
+  subscribe: (listener: (message: RunBusMessage) => void) => () => void
+  close?: () => void
+}
+
+export type RunEvent = {
+  type:
+    | 'run.started'
+    | 'run.finished'
+    | 'run.parked'
+    | 'run.unknown_kind'
+    | 'run.newer_version'
+    | 'locks.unavailable'
+    | 'store.unavailable'
+    | 'store.write_failed'
+    | 'restore.failed'
+    | 'prune.failed'
+  runId?: string
+  step?: string
+  status?: RunStatus
+  error?: unknown
+}
+
+export type HeldBy = 'here' | 'other-tab' | 'none'
+
+export type RunView = RunRow & { heldBy: HeldBy }
+
+export type StartOptions = { dedupeKey?: string; subjects?: string[] }
