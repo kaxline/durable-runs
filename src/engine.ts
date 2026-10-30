@@ -316,7 +316,8 @@ export class Runs {
         ...(this.sweeping ? [this.sweeping] : []),
       ])
     }
-    await this.refreshing
+    // A refresh can start another as it ends; readers should see the last one.
+    while (this.refreshing) await this.refreshing
   }
 
   close(): void {
