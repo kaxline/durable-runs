@@ -58,6 +58,8 @@ export function defineRun<I, O>(definition: RunDefinition<I, O>): RunDefinition<
 function broadcastBus(name: string): RunBus | null {
   if (typeof BroadcastChannel === 'undefined') return null
   const channel = new BroadcastChannel(name)
+  // Node's channel keeps the process alive until closed; unref'd, it still delivers.
+  ;(channel as { unref?: () => void }).unref?.()
   return {
     post: (message) => channel.postMessage(message),
     subscribe: (listener) => {
