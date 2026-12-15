@@ -5,6 +5,7 @@ export default defineConfig({
     index: 'src/index.ts',
     memory: 'src/stores/memory.ts',
     dexie: 'src/stores/dexie.ts',
+    sqlite: 'src/stores/sqlite.ts',
     react: 'src/react.ts',
     testing: 'src/testing/index.ts',
   },

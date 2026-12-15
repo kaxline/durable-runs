@@ -7,13 +7,25 @@ import { dexieStore } from '../src/stores/dexie'
 import { memoryStore } from '../src/stores/memory'
 import { crashMatrix, storeContract, type StorePair } from '../src/testing'
 import type { RunStore } from '../src/types'
-import { sqliteStore } from './sqliteStore'
+import { Database } from 'bun:sqlite'
+import { sqliteStore } from '../src/stores/sqlite'
 import { threeStepRun } from './fixtures'
 
 const dir = mkdtempSync(join(tmpdir(), 'runs-store-'))
 afterAll(() => rmSync(dir, { recursive: true, force: true }))
 
 let counter = 0
+const connections: Database[] = []
+
+/** One connection per handle, as two processes would have. */
+function connect(path: string): Database {
+  const db = new Database(path)
+  db.exec('PRAGMA journal_mode = WAL')
+  db.exec('PRAGMA synchronous = NORMAL')
+  db.exec('PRAGMA busy_timeout = 2000')
+  connections.push(db)
+  return db
+}
 const opened: RunStore[] = []
 
 async function pairOf(a: RunStore, b: RunStore): Promise<StorePair> {
@@ -33,16 +45,17 @@ const backends: Record<string, () => Promise<StorePair>> = {
     const options = { name: `runs-${(counter += 1)}`, indexedDB, IDBKeyRange }
     return pairOf(dexieStore(options), dexieStore(options))
   },
-  'sqlite (test only)': async () => {
+  'sqlite on bun:sqlite': async () => {
     const path = join(dir, `runs-${(counter += 1)}.db`)
-    const first = sqliteStore(path)
+    const first = sqliteStore(connect(path))
     await first.open()
-    return pairOf(first, sqliteStore(path))
+    return pairOf(first, sqliteStore(connect(path)))
   },
 }
 
 afterAll(() => {
   for (const store of opened) store.close?.()
+  for (const db of connections) db.close()
 })
 
 for (const [name, makePair] of Object.entries(backends)) {
