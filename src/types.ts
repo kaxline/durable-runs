@@ -153,6 +153,11 @@ export type StepScope = {
   checkpoint: (fact: unknown) => Promise<void>
   /** What earlier attempts and this one committed. */
   checkpoints: unknown[]
+  /**
+   * Sets the run's `progress` on this host's views and tells subscribers. Kept in memory only: not
+   * encoded, not journaled, not sent to other tabs. Cleared when the step ends; ignored after that.
+   */
+  report: (detail: unknown) => void
 }
 
 export type RunContext = {
@@ -211,6 +216,15 @@ export type RunEvent = {
 
 export type HeldBy = 'here' | 'other-tab' | 'none'
 
-export type RunView = RunRow & { heldBy: HeldBy }
+/** A step row without its result and checkpoints, for a progress screen. */
+export type StepSummary = Pick<StepRow, 'key' | 'status' | 'attempt' | 'startedAt' | 'finishedAt' | 'error'>
+
+export type RunView = RunRow & {
+  heldBy: HeldBy
+  /** A live run's steps, in the order they started. Absent on an ended run: `get` reads those. */
+  steps?: StepSummary[]
+  /** The detail of the last `report` from the step executing in this host, if any. */
+  progress?: unknown
+}
 
 export type StartOptions = { dedupeKey?: string; subjects?: string[] }

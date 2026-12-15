@@ -31,4 +31,39 @@ describe('react hooks', () => {
     }
     expect(renderToString(createElement(Reader))).toContain('1/0/completed')
   })
+
+  test('a live run shows its steps and progress', async () => {
+    let release!: () => void
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const runs = createRuns({
+      store: memoryStore(),
+      definitions: [
+        defineRun({
+          kind: 'reports',
+          version: 1,
+          run: async (ctx) =>
+            ctx.step('upload', { onResume: 'repeat' }, async (step) => {
+              step.report({ done: 3, of: 10 })
+              await blocked
+            }),
+        }),
+      ],
+      bus: null,
+      locks: createLockTable().locksFor('tab'),
+    })
+    const { id } = await runs.start('reports', {})
+    while (!runs.snapshot().find((run) => run.id === id)?.progress) await Bun.sleep(1)
+
+    function Progress() {
+      const run = useRun(runs, id)
+      const step = run?.steps?.at(-1)
+      const progress = run?.progress as { done: number; of: number } | undefined
+      return `${step?.key}:${step?.status} ${progress?.done}/${progress?.of}`
+    }
+    expect(renderToString(createElement(Progress))).toContain('upload:started 3/10')
+    release()
+    await runs.settled()
+  })
 })

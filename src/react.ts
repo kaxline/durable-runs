@@ -1,4 +1,4 @@
-import { useMemo, useSyncExternalStore } from 'react'
+import { useCallback, useMemo, useSyncExternalStore } from 'react'
 import type { Runs } from './engine'
 import type { RunFilter, RunView } from './types'
 import { matchesFilter } from './types'
@@ -14,7 +14,11 @@ export function useRuns(runs: Runs, filter: Omit<RunFilter, 'scope'> = {}): RunV
   )
 }
 
+/**
+ * One run's view. It selects the run in `getSnapshot`, so a `report` from another run, which keeps
+ * this run's view object, doesn't render it again.
+ */
 export function useRun(runs: Runs, runId: string | undefined): RunView | undefined {
-  const all = useSyncExternalStore(runs.subscribe, runs.snapshot, runs.snapshot)
-  return useMemo(() => all.find((run) => run.id === runId), [all, runId])
+  const select = useCallback(() => runs.snapshot().find((run) => run.id === runId), [runs, runId])
+  return useSyncExternalStore(runs.subscribe, select, select)
 }

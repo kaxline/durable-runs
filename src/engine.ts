@@ -22,6 +22,7 @@ import type {
   StepOptions,
   StepRow,
   StepScope,
+  StepSummary,
 } from './types'
 import { isLive, WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from './types'
 
@@ -92,8 +93,26 @@ type Execution = {
   abort: AbortController
   steps: Map<string, StepRow>
   seen: Set<string>
+  /** The last `report` of the step in flight, boxed so `report(undefined)` still counts. */
+  progress?: { detail: unknown }
   halt?: HaltReason
   done: Promise<void>
+}
+
+function summarize(step: StepRow): StepSummary {
+  const { key, status, attempt, startedAt, finishedAt, error } = step
+  return {
+    key,
+    status,
+    attempt,
+    startedAt,
+    ...(finishedAt !== undefined ? { finishedAt } : {}),
+    ...(error ? { error } : {}),
+  }
+}
+
+function summaries(steps: Iterable<StepRow>): StepSummary[] {
+  return [...steps].map(summarize).sort((a, b) => a.startedAt - b.startedAt)
 }
 
 function errorRow(err: unknown): ErrorRow {
@@ -162,6 +181,8 @@ export class Runs {
   private starting = new Map<string, Promise<void>>()
   private waiters = new Map<string, AbortController>()
   private listeners = new Set<() => void>()
+  /** `wait`'s checks, which read the store, so they hear refreshes and not reports. */
+  private refreshListeners = new Set<() => void>()
   private views: RunView[] = []
   private sweeps = coalesced(
     () => this.sweepOnce().catch((error) => this.emit({ type: 'restore.failed', error })),
@@ -173,12 +194,14 @@ export class Runs {
         .list({ scope: this.scope() })
         .then((rows) => this.toViews(rows))
         .then((views) => {
-          this.views = views
+          // Steps and progress of this host's runs may have moved during the read.
+          this.views = this.withExecutions(views)
         })
         .catch((error) => this.emit({ type: 'restore.failed', error }))
         // Even after a failed read: `wait` reads the run itself, and the snapshot is unchanged.
         .finally(() => {
-          for (const listener of this.listeners) listener()
+          for (const listener of this.refreshListeners) listener()
+          this.notify()
         }),
     () => this.closed,
   )
@@ -272,7 +295,7 @@ export class Runs {
 
   async list(filter: RunFilter = {}): Promise<RunView[]> {
     const rows = await this.store.list({ scope: this.scope(), ...filter })
-    return this.toViews(rows)
+    return this.withExecutions(await this.toViews(rows))
   }
 
   async get(runId: string): Promise<{ run: RunRow; steps: StepRow[] } | null> {
@@ -308,7 +331,10 @@ export class Runs {
             reject(error)
           })
       }
-      const unsubscribe = this.subscribe(check)
+      this.refreshListeners.add(check)
+      const unsubscribe = () => {
+        this.refreshListeners.delete(check)
+      }
       check()
     })
   }
@@ -612,6 +638,8 @@ export class Runs {
           execution.halt = { kind: 'stale' }
           throw new Halt()
         }
+        // Before `changed`, so the refresh it starts sees the step.
+        if (change.step) execution.steps.set(change.step.key, change.step)
         this.changed()
         return
       } catch (error) {
@@ -759,7 +787,6 @@ export class Runs {
       finishedAt: this.now(),
     }
     await this.commit(execution, { step: finished, run: this.patch({ currentStep: null }) }, this.retryMs.completed)
-    execution.steps.set(row.key, finished)
     return { result: answer.result }
   }
 
@@ -791,7 +818,6 @@ export class Runs {
       step: started,
       run: this.patch({ currentStep: { key, attempt, startedAt } }),
     })
-    execution.steps.set(key, started)
 
     const checkpoints = await this.decodeAll(execution.runId, started.checkpoints)
     const scope: StepScope = {
@@ -804,15 +830,22 @@ export class Runs {
         const current = execution.steps.get(key)!
         const next = { ...current, checkpoints: [...current.checkpoints, encoded] }
         await this.commit(execution, { step: next, run: this.patch({}) })
-        execution.steps.set(key, next)
         checkpoints.push(fact)
+      },
+      report: (detail) => {
+        if (!active) return
+        execution.progress = { detail }
+        this.showProgress(execution)
       },
     }
 
+    let active = true
     let result: T
     try {
       result = await body(scope)
     } catch (error) {
+      active = false
+      delete execution.progress
       if (error instanceof Halt) throw error
       const failed: StepRow = {
         ...execution.steps.get(key)!,
@@ -821,9 +854,11 @@ export class Runs {
         finishedAt: this.now(),
       }
       await this.commit(execution, { step: failed, run: this.patch({}) })
-      execution.steps.set(key, failed)
       return { error }
     }
+    // Cleared without a notification: the write below brings the next one.
+    active = false
+    delete execution.progress
 
     const current = execution.steps.get(key)!
     const encoded = await this.encodeStep(execution, current, result)
@@ -834,7 +869,6 @@ export class Runs {
       finishedAt: this.now(),
     }
     await this.commit(execution, { step: finished, run: this.patch({ currentStep: null }) }, this.retryMs.completed)
-    execution.steps.set(key, finished)
     return { result }
   }
 
@@ -893,14 +927,48 @@ export class Runs {
     return Promise.all(values.map((value) => this.decode(runId, value)))
   }
 
+  /** A live run executing elsewhere costs one `get` for its steps; `withExecutions` fills in this host's. */
   private async toViews(rows: RunRow[]): Promise<RunView[]> {
     const held = await this.locks.heldNames().catch(() => new Set<string>())
-    return rows
-      .map((run): RunView => {
+    const views = await Promise.all(
+      rows.map(async (run): Promise<RunView> => {
         if (this.executions.has(run.id)) return { ...run, heldBy: 'here' }
-        return { ...run, heldBy: held.has(this.lockName(run.id)) ? 'other-tab' : 'none' }
-      })
-      .sort((a, b) => b.createdAt - a.createdAt)
+        const heldBy = held.has(this.lockName(run.id)) ? 'other-tab' : 'none'
+        if (!isLive(run.status)) return { ...run, heldBy }
+        const found = await this.store.get(run.id)
+        return { ...run, heldBy, steps: summaries(found?.steps ?? []) }
+      }),
+    )
+    return views.sort((a, b) => b.createdAt - a.createdAt)
+  }
+
+  /** Puts the steps and progress of the runs executing here on their views, without a store read. */
+  private withExecutions(views: RunView[]): RunView[] {
+    return views.map((view) => {
+      const execution = this.executions.get(view.id)
+      if (!execution || !isLive(view.status)) return view
+      const { progress: _stale, ...rest } = view
+      return {
+        ...rest,
+        steps: summaries(execution.steps.values()),
+        ...(execution.progress ? { progress: execution.progress.detail } : {}),
+      }
+    })
+  }
+
+  /** Replaces one view, so the others keep their identity, and tells subscribers. */
+  private showProgress(execution: Execution): void {
+    const index = this.views.findIndex((view) => view.id === execution.runId)
+    if (index >= 0 && execution.progress) {
+      const views = [...this.views]
+      views[index] = { ...views[index]!, progress: execution.progress.detail }
+      this.views = views
+    }
+    this.notify()
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) listener()
   }
 
   /** Tells this tab's readers and the other tabs that something moved. */

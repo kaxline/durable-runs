@@ -26,5 +26,6 @@ export type {
   StepRetry,
   StepRow,
   StepScope,
+  StepSummary,
   WaitingFor,
 } from './types'

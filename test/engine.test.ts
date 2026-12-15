@@ -940,3 +940,275 @@ describe('the crash matrix', () => {
     })
   })
 })
+
+/** A store that counts the calls to each method, for showing what a view change costs. */
+function counted(store: RunStore) {
+  const calls = { get: 0, write: 0, list: 0 }
+  const wrapped: RunStore = {
+    ...store,
+    durable: store.durable,
+    open: () => store.open(),
+    create: (run) => store.create(run),
+    claim: (runId, expected) => store.claim(runId, expected),
+    write: (runId, claim, change) => {
+      calls.write += 1
+      return store.write(runId, claim, change)
+    },
+    get: (runId) => {
+      calls.get += 1
+      return store.get(runId)
+    },
+    list: (filter) => {
+      calls.list += 1
+      return store.list(filter)
+    },
+    putBlob: (runId, blobId, blob) => store.putBlob(runId, blobId, blob),
+    getBlob: (runId, blobId) => store.getBlob(runId, blobId),
+    prune: (before) => store.prune(before),
+  }
+  return { store: wrapped, calls }
+}
+
+describe('progress views', () => {
+  test('a subscriber sees a step go from started to completed without calling get', async () => {
+    const release = deferred()
+    const { store, calls } = counted(memoryStore())
+    const runs = engine(
+      [
+        once('two', async (ctx) => {
+          await ctx.step('a', { onResume: 'repeat' }, () => release.promise)
+          await ctx.step('b', { onResume: 'repeat' }, () => 2)
+        }),
+      ],
+      { store },
+    )
+    const seen: string[] = []
+    let id = ''
+    runs.subscribe(() => {
+      const view = runs.snapshot().find((run) => run.id === id)
+      const steps = view?.steps?.map((step) => `${step.key}:${step.status}`).join(',')
+      if (steps !== undefined && seen.at(-1) !== steps) seen.push(steps)
+    })
+    ;({ id } = await runs.start('two', {}))
+    while (!seen.includes('a:started')) await Bun.sleep(1)
+    const getsBefore = calls.get
+    release.resolve()
+    await runs.settled()
+
+    expect(seen).toContain('a:started')
+    expect(seen).toContain('a:completed,b:completed')
+    expect(seen.findIndex((steps) => steps.startsWith('a:completed'))).toBeGreaterThan(seen.indexOf('a:started'))
+    expect(calls.get).toBe(getsBefore)
+  })
+
+  test('a step summary leaves out results and checkpoints', async () => {
+    const release = deferred()
+    const runs = engine([
+      once('summary', async (ctx) => {
+        await ctx.step('a', { onResume: 'repeat' }, () => 'result')
+        await ctx.step('b', { onResume: 'repeat' }, async (step) => {
+          await step.checkpoint('fact')
+          await release.promise
+        })
+      }),
+    ])
+    const { id } = await runs.start('summary', {})
+    const view = async () => (await runs.list()).find((run) => run.id === id)
+    while ((await view())?.steps?.[1]?.status !== 'started') await Bun.sleep(1)
+    const [a, b] = (await view())!.steps!
+    expect(Object.keys(a!).sort()).toEqual(['attempt', 'finishedAt', 'key', 'startedAt', 'status'])
+    expect(Object.keys(b!).sort()).toEqual(['attempt', 'key', 'startedAt', 'status'])
+    release.resolve()
+    await runs.settled()
+  })
+
+  test('an ended run has no steps on its view, and get still has them', async () => {
+    const runs = engine([
+      once('fails', async (ctx) =>
+        ctx.step('a', { onResume: 'repeat' }, () => {
+          throw new Error('no')
+        }),
+      ),
+    ])
+    const { id } = await runs.start('fails', {})
+    await runs.wait(id)
+    await runs.settled()
+    const view = runs.snapshot().find((run) => run.id === id)
+    expect(view?.status).toBe('failed')
+    expect(view?.steps).toBeUndefined()
+    expect((await runs.get(id))?.steps[0]?.error?.message).toBe('no')
+  })
+
+  test('steps are in the order they started; a retried step moves to its new attempt', async () => {
+    let time = 100
+    const release = deferred()
+    const runs = engine(
+      [
+        once('ordered', async (ctx) => {
+          await ctx.step('first', { onResume: 'repeat' }, () => 1)
+          await ctx.step(
+            'flaky',
+            { onResume: 'repeat', retry: { attempts: 1, backoffMs: 1 } },
+            async (step) => {
+              if (step.attempt === 1) throw new Error('once')
+              await release.promise
+            },
+          )
+        }),
+      ],
+      { now: () => (time += 1) },
+    )
+    const { id } = await runs.start('ordered', {})
+    const view = () => runs.snapshot().find((run) => run.id === id)
+    while (view()?.steps?.[1]?.attempt !== 2) await Bun.sleep(1)
+    const steps = view()!.steps!
+    expect(steps.map((step) => step.key)).toEqual(['first', 'flaky'])
+    expect(steps[0]!.startedAt).toBeLessThan(steps[1]!.startedAt)
+    expect(steps[1]!.status).toBe('started')
+    release.resolve()
+    await runs.settled()
+  })
+
+  test('a live run held by another tab gets its steps from the store, and no progress', async () => {
+    const release = deferred()
+    const reported = deferred()
+    const store = memoryStore()
+    const table = createLockTable()
+    const hub = busHub()
+    const definition = once('elsewhere', async (ctx) => {
+      await ctx.step('inflight', { onResume: 'repeat' }, async (step) => {
+        step.report({ done: 1 })
+        reported.resolve()
+        await release.promise
+      })
+    })
+    const owner = engine([definition], { store, locks: table.locksFor('owner'), bus: hub.bus() })
+    const other = engine([definition], { store, locks: table.locksFor('other'), bus: hub.bus() })
+    const { id } = await owner.start('elsewhere', {})
+    await reported.promise
+    const mine = () => owner.snapshot().find((run) => run.id === id)
+    const theirs = () => other.snapshot().find((run) => run.id === id)
+    while (theirs()?.steps?.[0]?.status !== 'started') await Bun.sleep(1)
+    expect(theirs()?.heldBy).toBe('other-tab')
+    expect(theirs()?.progress).toBeUndefined()
+    expect(mine()?.progress).toEqual({ done: 1 })
+    release.resolve()
+    await owner.settled()
+    other.close()
+  })
+})
+
+describe('scope.report', () => {
+  test('ten reports make ten notifications and no store writes', async () => {
+    const release = deferred()
+    const { store, calls } = counted(memoryStore())
+    let heard = 0
+    let during = { heard: 0, writes: 0, gets: 0, lists: 0 }
+    let progress: unknown
+    const runs = engine(
+      [
+        once('reports', async (ctx) => {
+          await ctx.step('work', { onResume: 'repeat' }, async (step) => {
+            while (!runs.snapshot().find((run) => run.id === ctx.runId)?.steps?.length) await Bun.sleep(1)
+            const before = { heard, writes: calls.write, gets: calls.get, lists: calls.list }
+            for (let i = 1; i <= 10; i += 1) step.report({ done: i, of: 10 })
+            during = {
+              heard: heard - before.heard,
+              writes: calls.write - before.writes,
+              gets: calls.get - before.gets,
+              lists: calls.list - before.lists,
+            }
+            progress = runs.snapshot().find((run) => run.id === ctx.runId)?.progress
+            await release.promise
+          })
+        }),
+      ],
+      { store },
+    )
+    runs.subscribe(() => {
+      heard += 1
+    })
+    const { id } = await runs.start('reports', {})
+    while (during.heard === 0) await Bun.sleep(1)
+    expect(during).toEqual({ heard: 10, writes: 0, gets: 0, lists: 0 })
+    expect(progress).toEqual({ done: 10, of: 10 })
+    release.resolve()
+    await runs.settled()
+    expect(runs.snapshot().find((run) => run.id === id)?.progress).toBeUndefined()
+  })
+
+  test('a report leaves the other runs’ views as they were', async () => {
+    const release = deferred()
+    const block = deferred()
+    const runs = engine([
+      once('blocked', async (ctx) => {
+        await ctx.step('wait', { onResume: 'repeat' }, () => block.promise)
+      }),
+      once('reports', async (ctx) => {
+        await ctx.step('work', { onResume: 'repeat' }, async (step) => {
+          await release.promise
+          step.report('half')
+        })
+      }),
+    ])
+    const blocked = await runs.start('blocked', {})
+    const reporting = await runs.start('reports', {})
+    const view = (id: string) => runs.snapshot().find((run) => run.id === id)
+    while (view(blocked.id)?.steps?.length !== 1 || view(reporting.id)?.steps?.length !== 1) await Bun.sleep(1)
+    const before = view(blocked.id)!
+    let after: unknown
+    const unsubscribe = runs.subscribe(() => {
+      if (view(reporting.id)?.progress === 'half') after = view(blocked.id)
+    })
+    release.resolve()
+    while (after === undefined) await Bun.sleep(1)
+    unsubscribe()
+    expect(after).toBe(before)
+    block.resolve()
+    await runs.settled()
+  })
+
+  test('progress clears when the step fails, and a report after the step ends is ignored', async () => {
+    let kept: { report: (detail: unknown) => void } | undefined
+    const runs = engine([
+      once('fails', async (ctx) => {
+        await ctx.step('a', { onResume: 'repeat' }, (step) => {
+          kept = step
+          step.report('almost')
+          throw new Error('no')
+        })
+      }),
+    ])
+    const { id } = await runs.start('fails', {})
+    await runs.wait(id)
+    await runs.settled()
+    let heard = 0
+    runs.subscribe(() => {
+      heard += 1
+    })
+    kept!.report('late')
+    expect(heard).toBe(0)
+    expect(runs.snapshot().find((run) => run.id === id)?.progress).toBeUndefined()
+  })
+
+  test('progress clears when a stopped step returns', async () => {
+    const release = deferred()
+    const runs = engine([
+      once('stops', async (ctx) => {
+        await ctx.step('a', { onResume: 'repeat' }, async (step) => {
+          step.report('going')
+          await release.promise
+        })
+        await ctx.step('b', { onResume: 'repeat' }, () => 1)
+      }),
+    ])
+    const { id } = await runs.start('stops', {})
+    const view = () => runs.snapshot().find((run) => run.id === id)
+    while (view()?.progress !== 'going') await Bun.sleep(1)
+    await runs.stop(id)
+    release.resolve()
+    await runs.settled()
+    expect(view()?.status).toBe('stopped')
+    expect(view()?.progress).toBeUndefined()
+  })
+})
