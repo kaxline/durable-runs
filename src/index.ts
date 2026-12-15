@@ -1,7 +1,7 @@
 export { createRuns, defineRun, Runs, type CreateRunsOptions } from './engine'
 export { decodeValue, encodeValue, RunValueError } from './encoding'
 export { createLockTable, webLocks } from './locks'
-export { isLive, LIVE_STATUSES } from './types'
+export { isLive, LIVE_STATUSES, matchesFilter, pruneCutoff } from './types'
 export type {
   Encoded,
   ErrorRow,

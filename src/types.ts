@@ -16,6 +16,25 @@ export function isLive(status: RunStatus): boolean {
   return LIVE_STATUSES.includes(status)
 }
 
+/** Whether a run passes a list filter. Every store and `useRuns` apply this one rule. */
+export function matchesFilter(run: RunRow, filter: RunFilter): boolean {
+  return (
+    (filter.live === undefined || isLive(run.status) === filter.live) &&
+    (filter.kind === undefined || run.kind === filter.kind) &&
+    (filter.scope === undefined || run.scope === filter.scope) &&
+    (filter.subject === undefined || run.subjects.includes(filter.subject))
+  )
+}
+
+/**
+ * The `updatedAt` before which `prune` removes an ended run: `failed` for failed and interrupted
+ * runs, `terminal` for the rest. Null for a live run, which is never pruned.
+ */
+export function pruneCutoff(run: RunRow, before: { terminal: number; failed: number }): number | null {
+  if (isLive(run.status)) return null
+  return run.status === 'failed' || run.status === 'interrupted' ? before.failed : before.terminal
+}
+
 export type ErrorRow = { name: string; message: string }
 
 export type RunRow = {

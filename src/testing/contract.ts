@@ -142,20 +142,32 @@ export const storeContract: StoreCheck[] = [
     },
   },
   {
-    name: 'prune removes ended runs with their steps and blobs, by age, and leaves live ones',
+    name: 'prune removes ended runs by age, failed and interrupted ones by the failed cutoff, and never live ones',
     run: async ({ a, b }) => {
       const old = runRow({ status: 'completed', updatedAt: 10 })
-      const failed = runRow({ status: 'failed', updatedAt: 10 })
+      const stopped = runRow({ status: 'stopped', updatedAt: 10 })
       const recent = runRow({ status: 'completed', updatedAt: 500 })
-      const waiting = runRow({ status: 'waiting', updatedAt: 10 })
-      for (const run of [old, failed, recent, waiting]) await a.create(run)
+      const failed = runRow({ status: 'failed', updatedAt: 10 })
+      const interrupted = runRow({ status: 'interrupted', updatedAt: 10 })
+      const oldFailed = runRow({ status: 'failed', updatedAt: 2 })
+      const oldInterrupted = runRow({ status: 'interrupted', updatedAt: 2 })
+      const waiting = runRow({ status: 'waiting', updatedAt: 1 })
+      const runs = [old, stopped, recent, failed, interrupted, oldFailed, oldInterrupted, waiting]
+      for (const run of runs) await a.create(run)
       await a.write(old.id, 0, { step: stepRow() })
-      await a.putBlob(old.id, 'blob', new Blob(['bytes']))
       await a.prune({ terminal: 100, failed: 5 })
-      assert((await b.get(old.id)) === null, 'an old completed run goes')
-      assert((await b.get(failed.id)) !== null, 'failed runs have their own cutoff')
-      assert((await b.get(recent.id)) !== null, 'a recent run stays')
-      assert((await b.get(waiting.id)) !== null, 'a waiting run is never pruned')
+      const gone = async (run: RunRow) => (await b.get(run.id)) === null
+      assert(await gone(old), 'a completed run older than the terminal cutoff goes, with its steps')
+      assert(await gone(stopped), 'a stopped run uses the terminal cutoff')
+      assert(!(await gone(recent)), 'a run newer than the terminal cutoff stays')
+      assert(!(await gone(failed)), 'a failed run uses the failed cutoff, not the terminal one')
+      assert(!(await gone(interrupted)), 'an interrupted run uses the failed cutoff, not the terminal one')
+      assert(await gone(oldFailed), 'a failed run older than the failed cutoff goes')
+      assert(await gone(oldInterrupted), 'an interrupted run older than the failed cutoff goes')
+      assert(!(await gone(waiting)), 'a waiting run is never pruned')
+      const recreated = runRow({ id: old.id })
+      await a.create(recreated)
+      assert((await b.get(old.id))?.steps.length === 0, 'the pruned run’s steps went with it')
     },
   },
   {

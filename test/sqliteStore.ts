@@ -1,6 +1,6 @@
 import { Database } from 'bun:sqlite'
 import type { RunChange, RunFilter, RunRow, RunStore, StepRow } from '../src/types'
-import { isLive, LIVE_STATUSES } from '../src/types'
+import { LIVE_STATUSES, matchesFilter, pruneCutoff } from '../src/types'
 
 const LIVE_SQL = LIVE_STATUSES.map((status) => `'${status}'`).join(', ')
 
@@ -82,15 +82,7 @@ export function sqliteStore(path: string): RunStore {
         claim: number
         status: string
       }[]
-      return rows
-        .map(parseRun)
-        .filter(
-          (run) =>
-            (filter.live === undefined || isLive(run.status) === filter.live) &&
-            (filter.kind === undefined || run.kind === filter.kind) &&
-            (filter.scope === undefined || run.scope === filter.scope) &&
-            (filter.subject === undefined || run.subjects.includes(filter.subject)),
-        )
+      return rows.map(parseRun).filter((run) => matchesFilter(run, filter))
     },
     putBlob: async (runId, blobId, blob) => {
       const bytes = new Uint8Array(await blob.arrayBuffer())
@@ -116,9 +108,8 @@ export function sqliteStore(path: string): RunStore {
           status: string
         }[]
         for (const run of runs.map(parseRun)) {
-          if (isLive(run.status)) continue
-          const failed = run.status === 'failed' || run.status === 'interrupted'
-          if (run.updatedAt >= (failed ? before.failed : before.terminal)) continue
+          const cutoff = pruneCutoff(run, before)
+          if (cutoff === null || run.updatedAt >= cutoff) continue
           db.query('DELETE FROM runs WHERE id = ?').run(run.id)
           db.query('DELETE FROM steps WHERE run_id = ?').run(run.id)
         }

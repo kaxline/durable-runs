@@ -1,7 +1,5 @@
 import type { RunChange, RunFilter, RunRow, RunStore, StepRow } from '../types'
-import { isLive } from '../types'
-
-const FAILED_STATUSES = ['failed', 'interrupted']
+import { isLive, matchesFilter, pruneCutoff } from '../types'
 
 const copy = <T>(value: T): T => structuredClone(value)
 
@@ -47,24 +45,15 @@ export function memoryStore(): RunStore {
       return { run: copy(run), steps: copy([...(steps.get(runId)?.values() ?? [])]) }
     },
     list: async (filter: RunFilter) =>
-      copy(
-        [...runs.values()].filter(
-          (run) =>
-            (filter.live === undefined || isLive(run.status) === filter.live) &&
-            (filter.kind === undefined || run.kind === filter.kind) &&
-            (filter.scope === undefined || run.scope === filter.scope) &&
-            (filter.subject === undefined || run.subjects.includes(filter.subject)),
-        ),
-      ),
+      copy([...runs.values()].filter((run) => matchesFilter(run, filter))),
     putBlob: async (runId, blobId, blob) => {
       blobs.set(blobKey(runId, blobId), { blob, createdAt: Date.now() })
     },
     getBlob: async (runId, blobId) => blobs.get(blobKey(runId, blobId))?.blob ?? null,
     prune: async (before) => {
       for (const run of [...runs.values()]) {
-        if (isLive(run.status)) continue
-        const cutoff = FAILED_STATUSES.includes(run.status) ? before.failed : before.terminal
-        if (run.updatedAt >= cutoff) continue
+        const cutoff = pruneCutoff(run, before)
+        if (cutoff === null || run.updatedAt >= cutoff) continue
         runs.delete(run.id)
         steps.delete(run.id)
       }
