@@ -1,15 +1,27 @@
 {
   "name": "@permapress/runs",
-  "private": true,
+  "version": "0.1.0",
+  "description": "A step journal for durable runs in the browser: work that resumes on the next load, in any tab",
   "license": "MIT",
-  "version": "0.0.1",
   "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/JournoLabs/__REPO__.git"
+  },
+  "homepage": "https://github.com/JournoLabs/__REPO__#readme",
+  "bugs": "https://github.com/JournoLabs/__REPO__/issues",
+  "keywords": ["durable", "workflow", "journal", "indexeddb", "web-locks", "browser"],
   "exports": {
     ".": "./src/index.ts",
     "./memory": "./src/stores/memory.ts",
     "./dexie": "./src/stores/dexie.ts",
     "./react": "./src/react.ts",
     "./testing": "./src/testing/index.ts"
+  },
+  "scripts": {
+    "test": "bun test test/",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "check": "bun run typecheck && bun run test"
   },
   "peerDependencies": {
     "dexie": "^4.4.6",
@@ -20,6 +32,13 @@
     "react": { "optional": true }
   },
   "devDependencies": {
-    "fake-indexeddb": "^6.0.0"
+    "@types/bun": "1.4.5",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "dexie": "^4.4.6",
+    "fake-indexeddb": "^6.0.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^5.9.3"
   }
 }

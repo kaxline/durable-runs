@@ -296,7 +296,7 @@ describe('onResume', () => {
   }
 
   test("'stop' interrupts a step that was cut off", async () => {
-    const never = deferred()
+    const never = deferred<never>()
     let attempts = 0
     const { store, table, definition } = crashAfterStart(async (ctx) => {
       await ctx.step('charge', { onResume: 'stop' }, () => {
@@ -313,7 +313,7 @@ describe('onResume', () => {
   })
 
   test('reconcile answering unknown parks the run and sends nothing; Try again asks again', async () => {
-    const never = deferred()
+    const never = deferred<never>()
     let attempts = 0
     let answer: 'unknown' | true = 'unknown'
     const { store, table, definition } = crashAfterStart(async (ctx) =>
@@ -347,7 +347,7 @@ describe('onResume', () => {
   })
 
   test('a thrown reconcile fails the run and never repeats the effect', async () => {
-    const never = deferred()
+    const never = deferred<never>()
     let attempts = 0
     const { store, table, definition } = crashAfterStart(async (ctx) =>
       ctx.step(
@@ -403,7 +403,7 @@ describe('onResume', () => {
   })
 
   test('checkpoints survive into the next attempt', async () => {
-    const never = deferred()
+    const never = deferred<never>()
     const { store, table, definition } = crashAfterStart(async (ctx) =>
       ctx.step(
         'send',
@@ -611,7 +611,7 @@ describe('tabs', () => {
   })
 
   test('a second tab takes a run over the moment its holder dies', async () => {
-    const never = deferred()
+    const never = deferred<never>()
     const store = memoryStore()
     const table = createLockTable()
     let tab = 'first'
