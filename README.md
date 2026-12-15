@@ -27,7 +27,7 @@ install yourself.
 
 The core uses only web platform APIs (IndexedDB through the store, Web Locks, BroadcastChannel,
 `crypto.randomUUID`) and touches none of them at import time, so it can be imported during SSR or
-in Node tests.
+in Node tests. It also runs in Node; see [Node and other process hosts](#node-and-other-process-hosts).
 
 ## Defining a run
 
@@ -247,6 +247,8 @@ The methods:
 - `abandon(runId)` gives up on a `waiting` or `failed` run; it ends `interrupted`.
 - `dismiss(runId)` marks a finished run as seen (`dismissedAt`), for hiding it from a list.
 - `nudge(resource)` resumes the runs waiting for that resource.
+- `sweep()` looks for live runs to claim or resume, as the host does on its own at start (see
+  [Tabs](#tabs)).
 - `settled()` resolves when nothing is executing in this tab, `ready` once the store is open and
   the first sweep is done, and `close()` lets go of listeners and lock requests.
 
@@ -307,7 +309,29 @@ tab that wakes up after another has taken its run over.
 
 Where `navigator.locks` is missing, `createRuns` grants each lock within the tab and emits
 `locks.unavailable`. Two tabs could then run the same step, so `{ reconcile }` steps don't start:
-the run becomes `waiting` with `waitingFor: 'locks'`. `'repeat'` steps still run.
+the run becomes `waiting` with `waitingFor: 'locks'`. `'repeat'` steps still run. A sweep by a host
+whose locks are exclusive resumes such a run.
+
+## Node and other process hosts
+
+The core runs in Node, an Electron main process included. A process takes the place of a tab, and
+"the next load" is the next launch: a run cut off by a crash or a quit resumes when the process
+calls `createRuns` again.
+
+Recent Node releases have `navigator.locks` (24.21 does; 24.3 and 22.14 don't), and `createRuns`
+uses it when it is there. Node holds those locks per process, so they keep the runs of one process
+apart and nothing more. Without `navigator.locks`, `{ reconcile }` steps park as described in
+[Tabs](#tabs). When one process is the only one that opens the store, pass
+`locks: createLockTable().locksFor('main')`, which is exclusive within the process. Two processes
+sharing a store need a lock that spans them, which this package doesn't provide.
+
+Node's `BroadcastChannel` reaches other threads of the same process, not other processes. A
+single-threaded host can pass `bus: null`. The default bus doesn't keep the process alive, and
+`close()` lets go of it.
+
+There is no `visibilitychange` in Node, so sweeps run when the host starts and when the bus reports
+a change. A host that wants more calls `runs.sweep()`, for example on Electron's `powerMonitor`
+`resume` event.
 
 ## Versions
 
