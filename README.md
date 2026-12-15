@@ -14,7 +14,7 @@ work stops when the last tab closes and continues when one opens again.
 npm install durable-runs
 ```
 
-The package is ESM only and has five entry points. Two of them need a peer dependency, which you
+The package is ESM only and has six entry points. Two of them need a peer dependency, which you
 install yourself.
 
 | entry | what it holds | needs |
@@ -22,6 +22,7 @@ install yourself.
 | `durable-runs` | `defineRun`, `createRuns`, the types, value encoding, locks | nothing |
 | `durable-runs/memory` | `memoryStore`, not durable, for tests and as a fallback | nothing |
 | `durable-runs/dexie` | `dexieStore`, on IndexedDB | `dexie` `^4.4.6` |
+| `durable-runs/sqlite` | `sqliteStore`, on a SQLite database you open | nothing: you pass the handle |
 | `durable-runs/react` | `useRuns` and `useRun` | `react` `^19.0.0` |
 | `durable-runs/testing` | `storeContract`, `crashMatrix`, `EffectLedger` | nothing |
 
@@ -316,7 +317,7 @@ whose locks are exclusive resumes such a run.
 
 The core runs in Node, an Electron main process included. A process takes the place of a tab, and
 "the next load" is the next launch: a run cut off by a crash or a quit resumes when the process
-calls `createRuns` again.
+calls `createRuns` again. `sqliteStore` (see [Stores](#stores)) is the durable store for a process.
 
 Recent Node releases have `navigator.locks` (24.21 does; 24.3 and 22.14 don't), and `createRuns`
 uses it when it is there. Node holds those locks per process, so they keep the runs of one process
@@ -348,6 +349,28 @@ A run stores its definition's `version`. Bump it when step keys or what they mea
 `dexieStore({ name })` keeps runs, steps and blobs in an IndexedDB database of its own, and commits
 with `chromeTransactionDurability: 'strict'` so a write has reached disk before it resolves.
 `memoryStore()` keeps them in the page.
+
+`sqliteStore(db, { prefix })` keeps them in a SQLite database you have opened, through
+better-sqlite3's `Database`, `node:sqlite`'s `DatabaseSync` or `bun:sqlite`'s `Database`. It creates
+its tables on `open()`, named with `prefix` (default `'durable_'`) so they can sit beside your own,
+and never closes the handle. Each change is one transaction, and writes begin with `BEGIN IMMEDIATE`.
+
+```ts
+import { DatabaseSync } from 'node:sqlite'
+import { sqliteStore } from 'durable-runs/sqlite'
+
+const db = new DatabaseSync('app.db')
+db.exec('PRAGMA journal_mode = WAL')
+db.exec('PRAGMA synchronous = NORMAL')
+const sqliteRuns = createRuns({ store: sqliteStore(db), definitions: [importPage], bus: null })
+```
+
+The store leaves pragmas to you, and `write` resolves once SQLite has committed, so what a write
+survives depends on `synchronous`. In WAL mode, `NORMAL` survives a crash of the process, which is
+what the store promises below ask for, but can lose the last commits if the machine loses power.
+`FULL` survives that too, at the cost of a sync on every commit. When more than one connection opens
+the file, give each a `busy_timeout`; two processes also need locks that span them (see
+[Node and other process hosts](#node-and-other-process-hosts)).
 
 A store implements `RunStore`. It asks for no general transactions, no query language and no
 structured clone, so it fits a key-value store, SQL or an append-only file:

@@ -9,6 +9,10 @@ journal format; each such change is listed here with what to do about it.
   Before, nothing but `abandon` ended it.
 - The default bus no longer keeps a Node process alive.
 - README: a section on Node and other process hosts, and `sweep()` in the list of methods.
+- `durable-runs/sqlite`: `sqliteStore(db, { prefix })` on a handle from better-sqlite3, `node:sqlite`
+  or `bun:sqlite`. It replaces the test-only store.
+- The store contract, the crash matrix and a test that kills a process mid-step now run under Node
+  in `check:package`.
 
 ## 0.0.1
 

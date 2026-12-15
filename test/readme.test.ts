@@ -79,6 +79,7 @@ function check(files: Record<string, string>, name: string): string[] {
       [name]: ['src/index.ts'],
       [`${name}/memory`]: ['src/stores/memory.ts'],
       [`${name}/dexie`]: ['src/stores/dexie.ts'],
+      [`${name}/sqlite`]: ['src/stores/sqlite.ts'],
       [`${name}/react`]: ['src/react.ts'],
       [`${name}/testing`]: ['src/testing/index.ts'],
     },
