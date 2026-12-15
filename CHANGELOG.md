@@ -16,6 +16,12 @@ journal format; each such change is listed here with what to do about it.
 - `WAITING_FOR_ANSWER` (`'answer'`), `WAITING_FOR_LOCKS` (`'locks'`) and the `WaitingFor` type.
   `RunRow.waitingFor` is typed with them. Only `retry()` ends the `answer` wait; the `locks` wait
   also ends on a sweep by a host whose locks are exclusive.
+- Live run views (`snapshot()`, `list()`) carry `steps`, a `StepSummary` per step (`key`, `status`,
+  `attempt`, `startedAt`, `finishedAt`, `error`) in the order they started. A progress screen no
+  longer needs `get` for each live run. Runs executing in this host read them from memory; other
+  live runs cost one `store.get` each per refresh. Ended runs carry none.
+- `scope.report(detail)` in a step body sets `progress` on the run's view in the executing host and
+  tells subscribers, without touching the store or the bus. It clears when the step ends.
 - `storeContract`'s prune check covers `stopped` runs (terminal cutoff), `interrupted` runs (failed
   cutoff) and checks that a pruned run's steps go with it.
 
@@ -28,6 +34,9 @@ journal format; each such change is listed here with what to do about it.
 - A refresh of `snapshot` whose `store.list` throws emits `restore.failed`, and stops rerunning
   once the engine is closed, as a sweep does. Subscribers are still told, so `wait` resolves even
   while `list` fails; before, it hung.
+- `wait` checks the run on refreshes only, so a `report` doesn't make it read the store.
+- `useRun` selects its run inside `getSnapshot`, so a change that leaves that run's view object
+  alone, such as another run's `report`, doesn't render it again.
 - `wait` rejects when the store's `get` throws, instead of staying pending until a later change.
 - A run parked as `waiting` for `locks` now resumes on a sweep by a host whose locks are exclusive.
   Before, nothing but `abandon` ended it.

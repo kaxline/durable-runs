@@ -68,7 +68,7 @@ Code between steps may only branch on `input` and on step results. Reading the c
 number, `localStorage` or the network outside a step gives a different answer on replay, and the
 function can then take a path the journal doesn't match. Put such reads in a step of their own.
 
-A step body receives `{ key, attempt, signal, checkpoint, checkpoints }`:
+A step body receives `{ key, attempt, signal, checkpoint, checkpoints, report }`:
 
 - `key` is `` `${runId}:${stepKey}` `` and is the same on every attempt, so it can be sent to a
   server as an idempotency key.
@@ -78,6 +78,10 @@ A step body receives `{ key, attempt, signal, checkpoint, checkpoints }`:
 - `checkpoint(fact)` commits a fact to the journal and resolves once it is stored, for use the
   moment something worth remembering exists, such as a job id the server returned.
 - `checkpoints` holds the facts that earlier attempts and this one committed.
+- `report(detail)` sets the run's `progress` to `detail`, for a progress screen, and tells this
+  host's subscribers. `detail` can be any value: it isn't encoded, journaled or sent to other tabs,
+  so only the host executing the run sees it. `progress` clears when the step completes, fails or
+  is halted, and a `report` after that is ignored.
 
 ### What a journal may hold
 
@@ -236,7 +240,8 @@ The methods:
   `dedupeKey`, a second `start` of the same kind and key returns the run that is still live instead
   of creating another. `subjects` are ids the run touches, for finding its runs from a record.
 - `list(filter)` returns the current scope's runs, newest first, filtered by `live`, `kind` or
-  `subject`. A `scope` in the filter replaces the current one. Each carries `heldBy` (see [Tabs](#tabs)).
+  `subject`. A `scope` in the filter replaces the current one. Each carries `heldBy` (see [Tabs](#tabs)),
+  and a live run also carries `steps` and `progress`, described after this list.
 - `get(runId)` returns the run row and its step rows; `output(runId)` returns the decoded output.
 - `wait(runId)` resolves once the run is no longer `pending` or `running`, in this tab or another;
   `wait(runId, { ended: true })` also waits out `waiting`. It rejects if there is no such run or the
@@ -254,6 +259,15 @@ The methods:
   [Tabs](#tabs)).
 - `settled()` resolves when nothing is executing in this tab, `ready` once the store is open and
   the first sweep is done, and `close()` lets go of listeners and lock requests.
+- `snapshot()` returns the current scope's runs as last read, in the same shape as `list()`, and
+  `subscribe(listener)` calls `listener` whenever that changes. It returns an unsubscribe function.
+
+A live run's view carries `steps`: one summary per step, in the order they started, with `key`,
+`status`, `attempt`, `startedAt`, `finishedAt` and `error`, and no results or checkpoints. For a
+run executing in this tab they come from memory; for one executing elsewhere, each refresh reads
+them with one `get`. An ended run's view has no `steps`, so `get(runId)` is the way to read them.
+`progress` holds the last `report` of the step in flight, on the host executing it. A report
+changes only that run's view object and tells subscribers without reading or writing the store.
 
 Finished runs are pruned on the sweep, at most once an hour: `completed` and `stopped` runs a day
 after they ended, `failed` and `interrupted` runs after a week. `waiting` runs are never pruned.
@@ -275,10 +289,26 @@ function RunStatus({ runs, runId }: { runs: Runs; runId: string }) {
   const run = useRun(runs, runId)
   return <p>{run ? `${run.status}, held by ${run.heldBy}` : 'gone'}</p>
 }
+
+function RunProgress({ runs, runId }: { runs: Runs; runId: string }) {
+  const run = useRun(runs, runId)
+  const progress = run?.progress as { done: number; of: number } | undefined
+  return (
+    <ol>
+      {run?.steps?.map((step) => (
+        <li key={step.key}>
+          {step.key}: {step.status}
+          {step.status === 'started' && progress ? ` (${progress.done} of ${progress.of})` : ''}
+        </li>
+      ))}
+    </ol>
+  )
+}
 ```
 
 `useRuns(runs, filter)` takes `live`, `kind` and `subject`, read field by field, so an inline object
-literal doesn't cause extra renders.
+literal doesn't cause extra renders. `useRun(runs, runId)` renders again only when that run's view
+changes, so a `report` from another run leaves it alone.
 
 ## Lifecycle
 
