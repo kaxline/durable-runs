@@ -60,7 +60,7 @@
     "test": "bun test test/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "check": "bun run typecheck && bun run test",
-    "check:package": "bun run build && node --test test/dist.test.mjs && publint && attw --pack --profile esm-only"
+    "check:package": "bun run build && node --test test/dist.test.mjs test/node.test.mjs && publint && attw --pack --profile esm-only"
   },
   "peerDependencies": {
     "dexie": "^4.4.6",

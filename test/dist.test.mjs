@@ -23,6 +23,7 @@ test('every entry loads under Node ESM with no DOM', async () => {
     assert.ok(name in main, name)
   assert.ok('memoryStore' in (await import('../dist/memory.js')))
   assert.ok('dexieStore' in (await import('../dist/dexie.js')))
+  assert.ok('sqliteStore' in (await import('../dist/sqlite.js')))
   for (const name of ['useRuns', 'useRun']) assert.ok(name in (await import('../dist/react.js')), name)
   for (const name of ['storeContract', 'crashMatrix', 'EffectLedger'])
     assert.ok(name in (await import('../dist/testing.js')), name)
