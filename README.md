@@ -1,0 +1,431 @@
+# __PKG__
+
+A step journal for work in the browser that takes several steps and may outlive the page. Each
+step's start, result and checkpoints are written to a journal in IndexedDB (or a store of your
+own), so a run that was cut off by a closed tab, a reload or a crash picks up where it stopped.
+
+"Durable" has a narrow meaning here. A run resumes on the next load of the page, in any tab of the
+same browser. Nothing runs without a tab: there is no service worker and no Background Sync, so
+work stops when the last tab closes and continues when one opens again.
+
+## Install
+
+```sh
+npm install __PKG__
+```
+
+The package is ESM only and has five entry points. Two of them need a peer dependency, which you
+install yourself.
+
+| entry | what it holds | needs |
+| --- | --- | --- |
+| `__PKG__` | `defineRun`, `createRuns`, the types, value encoding, locks | nothing |
+| `__PKG__/memory` | `memoryStore`, not durable, for tests and as a fallback | nothing |
+| `__PKG__/dexie` | `dexieStore`, on IndexedDB | `dexie` `^4.4.6` |
+| `__PKG__/react` | `useRuns` and `useRun` | `react` `^19.0.0` |
+| `__PKG__/testing` | `storeContract`, `crashMatrix`, `EffectLedger` | nothing |
+
+The core uses only web platform APIs (IndexedDB through the store, Web Locks, BroadcastChannel,
+`crypto.randomUUID`) and touches none of them at import time, so it can be imported during SSR or
+in Node tests.
+
+## Defining a run
+
+A run definition is a plain async function. Each piece of work that has an effect, or that is slow
+enough to be worth not repeating, goes in a step:
+
+```ts
+import { defineRun } from '__PKG__'
+
+type ImportInput = { url: string; itemId: string }
+
+export const importPage = defineRun({
+  kind: 'import-page',
+  version: 1,
+  async run(ctx, input: ImportInput) {
+    const page = await ctx.step('fetch', { onResume: 'repeat', maxAgeMs: 10 * 60_000 }, ({ signal }) =>
+      fetchPage(input.url, signal),
+    )
+    if (!page.ok) return { result: 'unreachable' }
+    const summary = await ctx.step('summarize', { onResume: 'repeat' }, () => summarize(page.text))
+    await ctx.step('save', { onResume: 'repeat' }, ({ key }) => saveItem(input.itemId, summary, key))
+    return { result: 'saved' }
+  },
+})
+```
+
+On resume the function runs again from the top. A step that already completed returns its
+journaled result without running its body, so the function reaches the first unfinished step with
+the same values it had the first time. Two rules follow from that.
+
+Step keys are written by hand and stay the same across releases. A key names the step's journal
+entry; renaming one, or changing what a step means, is a new definition `version` (see
+[Versions](#versions)). A key can be used once per run; a second `ctx.step` with the same key
+throws.
+
+Code between steps may only branch on `input` and on step results. Reading the clock, a random
+number, `localStorage` or the network outside a step gives a different answer on replay, and the
+function can then take a path the journal doesn't match. Put such reads in a step of their own.
+
+A step body receives `{ key, attempt, signal, checkpoint, checkpoints }`:
+
+- `key` is `` `${runId}:${stepKey}` `` and is the same on every attempt, so it can be sent to a
+  server as an idempotency key.
+- `attempt` counts from 1.
+- `signal` aborts when the run is stopped. A body that ignores it runs to the end, and the run is
+  marked `stopped` only once the body returns.
+- `checkpoint(fact)` commits a fact to the journal and resolves once it is stored, for use the
+  moment something worth remembering exists, such as a job id the server returned.
+- `checkpoints` holds the facts that earlier attempts and this one committed.
+
+### What a journal may hold
+
+`input`, step results, checkpoints and the run's output may hold JSON values, `bigint`, `Date`,
+`Blob` and `File`. A `File` comes back with its name, type and `lastModified`. Bytes are written
+before the row that names them.
+
+Anything else is refused with a `RunValueError` when it is written, with the same message on every
+store: functions, class instances (`Map`, `URL`, an SDK client), `NaN` and `Infinity`, circular
+values and array holes. Object keys whose value is `undefined` are dropped. A refused input makes
+`start` reject; a refused step result fails the run at that step.
+
+A run holds ids, never live objects. Functions, clients and wallets come from variables the
+definition closes over, or from `ctx.need` (see [Waiting for a resource](#waiting-for-a-resource)).
+
+## What happens on resume
+
+Every step says what to do if it is found started and unfinished, which is what a closed tab leaves
+behind:
+
+| `onResume` | use for | a step found started and unfinished |
+| --- | --- | --- |
+| `'repeat'` | reads, overwrites, server calls that are safe twice | runs again with the same `key` |
+| `{ reconcile }` | effects that aren't safe twice and have no idempotency key | asks `reconcile`, then acts on its answer |
+| `'stop'` | effects that are neither safe twice nor checkable | the run becomes `interrupted` |
+
+`reconcile(checkpoints, ctx)` looks at the world, usually using what the body checkpointed, and
+answers one of three things:
+
+| answer | what follows |
+| --- | --- |
+| `{ happened: true, result }` | the step is `completed` with that result; the body doesn't run |
+| `{ happened: false }` | the body runs again |
+| `{ happened: 'unknown' }` | the run becomes `waiting` with `waitingFor: 'answer'`; nothing is sent |
+
+A reconcile that can't tell must never repeat the effect: it answers `'unknown'`, and the person
+decides with Try again (`runs.retry`, which asks `reconcile` again) or by giving up
+(`runs.abandon`). A reconcile that throws fails the run without running the body.
+
+```ts
+import { defineRun } from '__PKG__'
+
+export const submitOrder = defineRun({
+  kind: 'submit-order',
+  version: 1,
+  async run(ctx, input: { cartId: string }) {
+    return ctx.step(
+      'submit',
+      {
+        onResume: {
+          reconcile: async (checkpoints) => {
+            const orderId = checkpoints[0] as string | undefined
+            if (!orderId) return { happened: 'unknown' }
+            const order = await findOrder(orderId)
+            return order ? { happened: true, result: order.id } : { happened: false }
+          },
+        },
+      },
+      async ({ checkpoint }) => {
+        const orderId = await reserveOrderId(input.cartId)
+        await checkpoint(orderId)
+        await placeOrder(orderId)
+        return orderId
+      },
+    )
+  },
+})
+```
+
+A step whose body threw goes through `onResume` too when it is tried again, because an error such
+as a timeout says nothing about whether the effect landed. The exception is `'stop'`: a body that
+threw reported its own failure, so Try again runs it again, while a `'stop'` step that was cut off
+mid-flight makes the run `interrupted`.
+
+`maxAgeMs` makes a completed step run again on resume if its result is older than that, unless a
+later step has already completed using it. It suits results that expire, such as signed URLs.
+
+`retry: { attempts, backoffMs, when }` retries a step whose body threw, up to `attempts` more times,
+doubling the delay from `backoffMs` each time. `when(error)` can turn it down for errors that won't
+go away. Retries happen only while the tab is open, each one passes through `onResume`, and
+`'stop'` steps never retry.
+
+## Waiting for a resource
+
+Some runs need something that can't be journaled and may not be there on resume: a signed-in
+session, a connected wallet, a permission. `ctx.need(name)` asks the host for it:
+
+```ts
+import { defineRun } from '__PKG__'
+
+export const publishPost = defineRun({
+  kind: 'publish-post',
+  version: 1,
+  async run(ctx, input: { postId: string }) {
+    const draft = await ctx.step('load', { onResume: 'repeat' }, () => loadDraft(input.postId))
+    const session = await ctx.need<Session>('session')
+    return ctx.step('publish', { onResume: 'repeat' }, ({ key }) => publish(session, draft, key))
+  },
+})
+```
+
+The host passes `resources: { session: () => currentSession() }` to `createRuns`. When the function
+returns `null` or `undefined`, the run becomes `waiting` with `waitingFor: 'session'`, lets go of
+its lock and stops executing. When the resource arrives, the host calls `runs.nudge('session')` and
+the run replays from the top. A sweep (on load, or when the tab becomes visible) also resumes
+waiting runs whose resource is now there. A resource never enters the journal, so a resumed run
+always gets a fresh one. Asking for a name the host didn't register fails the run.
+
+## The host
+
+`createRuns` is called once per page, above anything that reads runs:
+
+```ts
+import { createRuns } from '__PKG__'
+import { dexieStore } from '__PKG__/dexie'
+
+const runs = createRuns({
+  store: dexieStore({ name: 'my-app-runs' }),
+  definitions: [importPage, submitOrder, publishPost],
+  resources: { session: () => currentSession() },
+  scope: () => currentAccountId() ?? 'signed-out',
+  redactKeys: ['token', 'authorization'],
+  onEvent: (event) => console.debug('runs', event),
+})
+
+const run = await runs.start('import-page', { url: 'https://example.com', itemId: 'item-1' }, {
+  dedupeKey: 'item-1',
+  subjects: ['item-1'],
+})
+await runs.wait(run.id)
+```
+
+The options:
+
+- `store` is where the journal lives. If its `open()` fails, runs carry on in memory and `onEvent`
+  receives `store.unavailable`. A store that isn't durable (`memoryStore`) emits the same event.
+- `definitions` are the kinds this page can run. A live run of a kind not listed is left alone.
+- `resources` are the functions behind `ctx.need`.
+- `scope` names whose runs this page should touch, such as the signed-in account. Runs started under
+  another scope aren't listed and aren't resumed, so one account's work never resumes under another.
+- `redactKeys` are object keys stripped from every value before it is written, at any depth. A
+  stripped value is absent on replay, so a later step that needs it gets it from `ctx.need`.
+- `onEvent` receives `run.started`, `run.finished`, `run.parked`, `run.unknown_kind`,
+  `run.newer_version`, `locks.unavailable`, `store.unavailable`, `store.write_failed`,
+  `restore.failed` and `prune.failed`. An exception thrown by it is ignored.
+- `namespace` (default `'default'`) is part of the lock and channel names; pages that share an
+  origin but not their runs use different namespaces.
+- `locks`, `bus` and `now` replace Web Locks, the BroadcastChannel and the clock. Tests use
+  `createLockTable()` and `bus: null`.
+
+The methods:
+
+- `start(kind, input, { dedupeKey, subjects })` creates the run and starts it in this tab. With a
+  `dedupeKey`, a second `start` of the same kind and key returns the run that is still live instead
+  of creating another. `subjects` are ids the run touches, for finding its runs from a record.
+- `list(filter)` returns the current scope's runs, newest first, filtered by `live`, `kind` or
+  `subject`. Each carries `heldBy` (see [Tabs](#tabs)).
+- `get(runId)` returns the run row and its step rows; `output(runId)` returns the decoded output.
+- `wait(runId)` resolves once the run is no longer `pending` or `running`, in this tab or another;
+  `wait(runId, { ended: true })` also waits out `waiting`.
+- `retry(runId)` is Try again: it re-enters a `failed` run at the step that failed, through its
+  `onResume`, or asks a `waiting` run's `reconcile` again.
+- `stop(runId)` aborts the step's `signal` and waits for the body to return before writing
+  `stopped`, so `stopped` is never written while an effect is still in flight. If another tab is
+  executing the run, the stop is sent to that tab.
+- `abandon(runId)` gives up on a `waiting` or `failed` run; it ends `interrupted`.
+- `dismiss(runId)` marks a finished run as seen (`dismissedAt`), for hiding it from a list.
+- `nudge(resource)` resumes the runs waiting for that resource.
+- `settled()` resolves when nothing is executing in this tab, `ready` once the store is open and
+  the first sweep is done, and `close()` lets go of listeners and lock requests.
+
+Finished runs are pruned on the sweep, at most once an hour: `completed` and `stopped` runs a day
+after they ended, `failed` and `interrupted` runs after a week. `waiting` runs are never pruned.
+
+### React
+
+`__PKG__/react` reads the host through `useSyncExternalStore`:
+
+```tsx
+import type { Runs } from '__PKG__'
+import { useRun, useRuns } from '__PKG__/react'
+
+function RunningList({ runs }: { runs: Runs }) {
+  const live = useRuns(runs, { live: true })
+  return <ul>{live.map((run) => <li key={run.id}>{run.kind}: {run.status}</li>)}</ul>
+}
+
+function RunStatus({ runs, runId }: { runs: Runs; runId: string }) {
+  const run = useRun(runs, runId)
+  return <p>{run ? `${run.status}, held by ${run.heldBy}` : 'gone'}</p>
+}
+```
+
+`useRuns(runs, filter)` takes `live`, `kind` and `subject`, read field by field, so an inline object
+literal doesn't cause extra renders.
+
+## Lifecycle
+
+```text
+pending → running → completed
+             ├────→ failed        a step threw; retry() re-enters it through onResume
+             ├────→ waiting       needs a resource or an answer; holds no lock
+             ├────→ interrupted   a 'stop' step was cut off, the version doesn't fit, or abandoned
+             └────→ stopped       stop() was called
+```
+
+`pending`, `running` and `waiting` are live (`isLive`, `LIVE_STATUSES`). A tab that dies leaves
+`running` in the row; what tells another tab the run is orphaned is that nobody holds its lock.
+
+## Tabs
+
+Each run has a Web Lock named `runs:<namespace>:<runId>`. A tab executes a run only while it holds
+that lock, and the browser releases it when the tab closes or crashes. Every view of a run carries
+`heldBy`: `'here'`, `'other-tab'` or `'none'`.
+
+A sweep runs when the host starts, when the tab becomes visible, and when another tab reports a
+change. It claims every live run in scope whose lock is free and resumes it. For a run whose lock
+another tab holds, it queues a request for that lock, so this tab takes the run over as soon as the
+holder dies, even while hidden. Tabs tell each other about changes through a BroadcastChannel
+message that carries no data, and then re-read the store.
+
+Each claim increments the run's `claim` number, and every write carries the claim it was made
+under. A store refuses a write under an older claim, and that execution ends without writing
+anything else. This covers a Stop followed by Try again while the old step is still running, and a
+tab that wakes up after another has taken its run over.
+
+Where `navigator.locks` is missing, `createRuns` grants each lock within the tab and emits
+`locks.unavailable`. Two tabs could then run the same step, so `{ reconcile }` steps don't start:
+the run becomes `waiting` with `waitingFor: 'locks'`. `'repeat'` steps still run.
+
+## Versions
+
+A run stores its definition's `version`. Bump it when step keys or what they mean change.
+
+| stored version | what happens |
+| --- | --- |
+| equal | resumes |
+| lower | resumes if the definition's `migrate(run, steps)` returns true, and the run takes the new version; otherwise `interrupted` |
+| higher | left alone and `run.newer_version` emitted: this is an old bundle in a stale tab, and the run belongs to a newer one |
+
+## Stores
+
+`dexieStore({ name })` keeps runs, steps and blobs in an IndexedDB database of its own, and commits
+with `chromeTransactionDurability: 'strict'` so a write has reached disk before it resolves.
+`memoryStore()` keeps them in the page.
+
+A store implements `RunStore`. It asks for no general transactions, no query language and no
+structured clone, so it fits a key-value store, SQL or an append-only file:
+
+```ts standalone
+interface RunStore {
+  readonly durable: boolean
+  open(): Promise<void>
+  create(run: RunRow): Promise<RunRow>
+  claim(runId: string, expected: number): Promise<boolean>
+  write(runId: string, claim: number, change: { run?: Partial<RunRow>; step?: StepRow }): Promise<boolean>
+  get(runId: string): Promise<{ run: RunRow; steps: StepRow[] } | null>
+  list(filter: { live?: boolean; kind?: string; scope?: string; subject?: string }): Promise<RunRow[]>
+  putBlob(runId: string, blobId: string, blob: Blob): Promise<void>
+  getBlob(runId: string, blobId: string): Promise<Blob | null>
+  prune(before: { terminal: number; failed: number }): Promise<void>
+  close?(): void
+}
+```
+
+Values reach a store already encoded as plain JSON (`Encoded`), so it can keep them as text. Each
+store must keep these promises:
+
+- `write` commits its run and step changes together or not at all, and resolves only once they
+  would survive the tab crashing.
+- `write` refuses a stale claim, and `claim` is a compare-and-set: of two racing callers, in
+  different tabs included, exactly one wins.
+- `create` enforces `dedupeKey` among live runs of the same kind, in the same atomic unit as the
+  insert.
+- A committed write is visible to the next read from any tab.
+- `prune` removes a run's steps and blobs with it, and blobs whose run never landed.
+
+`storeContract` from `__PKG__/testing` checks all but the first, which can't be observed from
+outside. It is a list of checks with no test framework attached. Each check gets two handles on one
+backend, as two tabs would have:
+
+```ts
+import { storeContract } from '__PKG__/testing'
+import { test } from 'bun:test'
+
+for (const check of storeContract) {
+  test(check.name, async () => {
+    const a = myStore('contract-db')
+    const b = myStore('contract-db')
+    await a.open()
+    await b.open()
+    await check.run({ a, b })
+  })
+}
+```
+
+### Testing a definition
+
+`crashMatrix` plays a run once to list its journal writes, then for each write crashes the run just
+before it and just after it, and resumes on a new host over the same store. It throws on the first
+case that doesn't end as the uninterrupted run did, where a step named in `exactlyOnce` had its
+effect land twice, where a step changed its `key`, or where the journal holds a redacted key.
+
+The definition is built around an `EffectLedger`, which stands in for the world: the run's fakes
+record their effects in it, and it survives the simulated crash.
+
+```ts
+import { defineRun } from '__PKG__'
+import { crashMatrix, EffectLedger } from '__PKG__/testing'
+
+const cases = await crashMatrix({
+  definition: (ledger: EffectLedger) =>
+    defineRun({
+      kind: 'charge',
+      version: 1,
+      async run(ctx) {
+        return ctx.step(
+          'charge',
+          {
+            onResume: {
+              reconcile: async () =>
+                ledger.happened('charge') ? { happened: true, result: 'charged' } : { happened: false },
+            },
+          },
+          ({ key }) => {
+            ledger.hit('charge', key)
+            return 'charged'
+          },
+        )
+      },
+    }),
+  input: {},
+  exactlyOnce: ['charge'],
+})
+console.log(`${cases.length} crash points pass`)
+```
+
+`makeStore` runs the matrix over a store of your own instead of memory, and `acceptEnd` allows the
+`interrupted` or `waiting` end that a `'stop'` step or an `'unknown'` answer produces.
+
+## Browser limits
+
+These are the browser behaviours a run depends on, checked by hand with the page in
+[`examples/checks`](examples/checks).
+
+<!-- browser-checks:start -->
+Not yet checked.
+<!-- browser-checks:end -->
+
+## Licence
+
+MIT. See [LICENSE](LICENSE).
