@@ -19,8 +19,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      # Trusted publishing (OIDC) needs a newer npm than Node 22 ships.
-      - run: npm install -g npm@latest
+      # Trusted publishing (OIDC) needs npm 11.5.1 or later; Node 22 ships npm 10.
+      - run: npm install -g npm@^11.21.0
       - name: The tag matches package.json
         run: |
           version="v$(node -p "require('./package.json').version")"
@@ -31,5 +31,17 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run check
       - run: bun run check:package
+      # A version published by hand (the first one, before a trusted publisher can exist) is skipped.
+      - name: Already on npm?
+        id: published
+        run: |
+          spec="$(node -p "const p = require('./package.json'); p.name + '@' + p.version")"
+          if npm view "$spec" version >/dev/null 2>&1; then
+            echo "$spec is already on npm; skipping publish"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
       # Authenticates through the trusted publisher configured on npmjs.com; no token.
-      - run: npm publish --provenance --access public
+      - if: steps.published.outputs.exists != 'true'
+        run: npm publish --provenance --access public
