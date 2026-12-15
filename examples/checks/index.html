@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>runs: browser checks</title>
+    <style>
+      body { font: 14px/1.4 system-ui, sans-serif; margin: 1.5rem; max-width: 70rem; }
+      table { border-collapse: collapse; width: 100%; margin: 0.5rem 0 1rem; }
+      th, td { border: 1px solid #ccc; padding: 0.25rem 0.5rem; text-align: left; vertical-align: top; }
+      code, td { font-family: ui-monospace, monospace; font-size: 12px; }
+      section { margin-bottom: 1.25rem; }
+      #facts span { margin-right: 1.25rem; }
+      pre { background: #f6f6f6; padding: 0.5rem; max-height: 14rem; overflow: auto; }
+    </style>
+  </head>
+  <body>
+    <h1>Browser checks</h1>
+    <p>
+      One run kind with three steps: <code>wait</code> (10 seconds, <code>'repeat'</code>),
+      <code>record</code> (appends to a ledger in <code>localStorage</code>, then takes 5 seconds,
+      <code>{ reconcile }</code>), and <code>verify</code> (hashes the input file). Runs are kept in
+      IndexedDB through <code>dexieStore</code> and held with Web Locks.
+    </p>
+    <p id="facts"></p>
+    <section>
+      <label>File <input id="file" type="file" /></label>
+      <button id="start">Start</button>
+      <button id="start-generated">Start with a generated file</button>
+      <button id="clear">Clear ledger and log</button>
+    </section>
+    <section>
+      <h2>Runs</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>run</th><th>status</th><th>step</th><th>attempt</th><th>heldBy</th><th>waitingFor</th>
+            <th>ledger</th><th>output or error</th><th></th>
+          </tr>
+        </thead>
+        <tbody id="runs"></tbody>
+      </table>
+    </section>
+    <section>
+      <h2>Attempt log</h2>
+      <p>Every step attempt, with the tab that ran it. Kept in <code>localStorage</code>, shared by all tabs.</p>
+      <pre id="log"></pre>
+    </section>
+    <section>
+      <h2>Events in this tab</h2>
+      <pre id="events"></pre>
+    </section>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

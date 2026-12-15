@@ -49,6 +49,7 @@
   "sideEffects": false,
   "scripts": {
     "build": "tsup",
+    "dev:checks": "bun --port 5391 examples/checks/index.html",
     "test": "bun test test/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "check": "bun run typecheck && bun run test",

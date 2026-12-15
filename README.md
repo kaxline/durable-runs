@@ -419,11 +419,32 @@ console.log(`${cases.length} crash points pass`)
 
 ## Browser limits
 
-These are the browser behaviours a run depends on, checked by hand with the page in
-[`examples/checks`](examples/checks).
+A run depends on a few browser behaviours that no unit test can reach. These are the known limits:
+
+| limit | what it means for a run |
+| --- | --- |
+| Work stops when the last tab of the origin closes | by design: the run resumes on the next load |
+| A tab that is frozen, or kept in the back/forward cache, may keep or drop its Web Lock | a second tab might claim a run whose step is still in flight; the claim number stops the old tab's writes, but an effect already sent still lands |
+| A machine that sleeps mid-step | the step's network calls may fail on wake; the step completes, fails, or retries as its `retry` says |
+| Safari can delete script-writable storage, IndexedDB included, for a site not visited for seven days | a run idle that long can vanish. The package doesn't call `navigator.storage.persist()`, since Firefox prompts the person for it; a host can call it |
+
+The checks below are run by hand with the page in [`examples/checks`](examples/checks), which
+describes each one. A cell says what was observed, with the browser version and date; "not yet
+checked" means nobody has run it there. Safari's seven-day deletion can't be checked in one
+sitting and has no row.
 
 <!-- browser-checks:start -->
-Not yet checked.
+| check | pass when | Chromium | Firefox | Safari |
+| --- | --- | --- | --- | --- |
+| Close the only tab during a step, reopen | the run resumes at that step, attempt 2, then completes | pass: resumed at `wait` attempt 2 and completed (156, 2026-12-14) | not yet checked | not yet checked |
+| Two tabs, close the holder during a step | the other tab takes over at once, even hidden | pass while visible: the second tab started attempt 2 at once and completed; a hidden second tab not yet checked (156, 2026-12-14) | not yet checked | not yet checked |
+| Close the tab during the `{ reconcile }` step | on resume the effect isn't repeated: the ledger holds one entry | pass, three times: `reconcile` answered `happened`, ledger 1 (156, 2026-12-14) | not yet checked | not yet checked |
+| Navigate away during a step and come back (bfcache) | one tab holds the lock; the ledger has one entry | not checked: this embedded build put no page in the bfcache, even a static one. Leaving unloaded the page; on return it resumed at a new attempt, one holder, ledger 1 (156, 2026-12-14) | not yet checked | not yet checked |
+| Freeze the holding tab while a second tab is open | recorded as observed | not yet checked | not yet checked | not yet checked |
+| Sleep the machine during a step, wake | the step completes or fails with an error; the run isn't left `running` with no lock | not yet checked | not yet checked | not yet checked |
+| A `File` input after a resume | same name, size and bytes | pass: same name, size and SHA-256 after a resume (156, 2026-12-14) | not yet checked | not yet checked |
+
+Chromium 156 here is an embedded build (an Electron app's browser view), not desktop Chrome.
 <!-- browser-checks:end -->
 
 ## Licence
