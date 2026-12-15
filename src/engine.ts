@@ -107,6 +107,35 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+/**
+ * Runs `fn` one at a time. A call while one is in flight marks it to run once more when that one
+ * ends, unless `closed` says the engine has closed, and returns the one in flight.
+ */
+function coalesced(fn: () => Promise<void>, closed: () => boolean) {
+  let running: Promise<void> | null = null
+  let again = false
+  const run = (): Promise<void> => {
+    if (running) {
+      again = true
+      return running
+    }
+    running = fn().finally(() => {
+      running = null
+      if (again && !closed()) {
+        again = false
+        void run()
+      }
+    })
+    return running
+  }
+  return {
+    run,
+    get running() {
+      return running
+    },
+  }
+}
+
 export function createRuns(options: CreateRunsOptions) {
   return new Runs(options)
 }
@@ -129,10 +158,22 @@ export class Runs {
   private waiters = new Map<string, AbortController>()
   private listeners = new Set<() => void>()
   private views: RunView[] = []
-  private refreshing: Promise<void> | null = null
-  private refreshAgain = false
-  private sweeping: Promise<void> | null = null
-  private sweepAgain = false
+  private sweeps = coalesced(
+    () => this.sweepOnce().catch((error) => this.emit({ type: 'restore.failed', error })),
+    () => this.closed,
+  )
+  private refreshes = coalesced(
+    () =>
+      this.store
+        .list({ scope: this.scope() })
+        .then((rows) => this.toViews(rows))
+        .then((views) => {
+          this.views = views
+          for (const listener of this.listeners) listener()
+        })
+        .catch((error) => this.emit({ type: 'restore.failed', error })),
+    () => this.closed,
+  )
   private lastPrune = 0
   private closed = false
   private unsubscribeBus: (() => void) | undefined
@@ -233,7 +274,7 @@ export class Runs {
 
   /**
    * Resolves when the run stops being `pending` or `running`, in this tab or another. With `ended`,
-   * it also waits out `waiting`.
+   * it also waits out `waiting`. Rejects if the run is missing or the store can't read it.
    */
   wait(runId: string, options: { ended?: boolean } = {}): Promise<RunRow> {
     return new Promise((resolve, reject) => {
@@ -249,7 +290,10 @@ export class Runs {
               resolve(found.run)
             }
           })
-          .catch(() => {})
+          .catch((error) => {
+            unsubscribe()
+            reject(error)
+          })
       }
       const unsubscribe = this.subscribe(check)
       check()
@@ -316,15 +360,15 @@ export class Runs {
   /** Resolves when nothing is executing in this tab. */
   async settled(): Promise<void> {
     await this.ready
-    while (this.executions.size > 0 || this.starting.size > 0 || this.sweeping) {
+    while (this.executions.size > 0 || this.starting.size > 0 || this.sweeps.running) {
       await Promise.allSettled([
         ...[...this.executions.values()].map((execution) => execution.done),
         ...this.starting.values(),
-        ...(this.sweeping ? [this.sweeping] : []),
+        ...(this.sweeps.running ? [this.sweeps.running] : []),
       ])
     }
     // A refresh can start another as it ends; readers should see the last one.
-    while (this.refreshing) await this.refreshing
+    while (this.refreshes.running) await this.refreshes.running
   }
 
   close(): void {
@@ -340,20 +384,7 @@ export class Runs {
 
   /** Claims every in-scope live run with a free lock, and queues behind the ones held elsewhere. */
   sweep(): Promise<void> {
-    if (this.sweeping) {
-      this.sweepAgain = true
-      return this.sweeping
-    }
-    this.sweeping = this.sweepOnce()
-      .catch((error) => this.emit({ type: 'restore.failed', error }))
-      .finally(() => {
-        this.sweeping = null
-        if (this.sweepAgain && !this.closed) {
-          this.sweepAgain = false
-          void this.sweep()
-        }
-      })
-    return this.sweeping
+    return this.sweeps.run()
   }
 
   private async sweepOnce(): Promise<void> {
@@ -858,25 +889,8 @@ export class Runs {
     this.refresh()
   }
 
+  /** Rereads the current scope's runs for `snapshot`. A failed read keeps the last views and says so. */
   private refresh(): void {
-    if (this.refreshing) {
-      this.refreshAgain = true
-      return
-    }
-    this.refreshing = this.store
-      .list({ scope: this.scope() })
-      .then((rows) => this.toViews(rows))
-      .then((views) => {
-        this.views = views
-        for (const listener of this.listeners) listener()
-      })
-      .catch(() => {})
-      .finally(() => {
-        this.refreshing = null
-        if (this.refreshAgain) {
-          this.refreshAgain = false
-          this.refresh()
-        }
-      })
+    void this.refreshes.run()
   }
 }

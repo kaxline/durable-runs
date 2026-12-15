@@ -789,6 +789,39 @@ describe('storage failures', () => {
     expect(events.map((event) => event.type)).toContain('restore.failed')
   })
 
+  test('a refresh that can’t list is reported, and the next change refreshes again', async () => {
+    const events: RunEvent[] = []
+    const inner = memoryStore()
+    let failing = false
+    const flaky: RunStore = {
+      ...inner,
+      list: (filter) => (failing ? Promise.reject(new Error('corrupt')) : inner.list(filter)),
+    }
+    const runs = engine([once('plain', async () => 1)], { store: flaky, onEvent: (event) => events.push(event) })
+    await runs.ready
+    failing = true
+    // Not `wait`: it hears about changes through the refresh that is failing here.
+    const { id } = await runs.start('plain', {})
+    await runs.settled()
+    const failed = events.filter((event) => event.type === 'restore.failed')
+    expect(failed.length).toBeGreaterThan(0)
+    expect((failed[0]!.error as Error).message).toBe('corrupt')
+    expect(runs.snapshot()).toEqual([])
+
+    failing = false
+    await runs.dismiss(id)
+    await runs.settled()
+    expect(runs.snapshot().map((run) => run.id)).toEqual([id])
+  })
+
+  test('wait rejects when the store can’t read the run', async () => {
+    const inner = memoryStore()
+    const broken: RunStore = { ...inner, get: () => Promise.reject(new Error('unreadable')) }
+    const runs = engine([], { store: broken })
+    await runs.ready
+    await expect(runs.wait('any')).rejects.toThrow('unreadable')
+  })
+
   test('the completed write retries for longer than the started write', async () => {
     const inner = memoryStore()
     let failures = 2

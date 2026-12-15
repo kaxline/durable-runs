@@ -237,7 +237,8 @@ The methods:
   `subject`. A `scope` in the filter replaces the current one. Each carries `heldBy` (see [Tabs](#tabs)).
 - `get(runId)` returns the run row and its step rows; `output(runId)` returns the decoded output.
 - `wait(runId)` resolves once the run is no longer `pending` or `running`, in this tab or another;
-  `wait(runId, { ended: true })` also waits out `waiting`.
+  `wait(runId, { ended: true })` also waits out `waiting`. It rejects if there is no such run or the
+  store's `get` throws.
 - `retry(runId)` is Try again: it re-enters a `failed` run at the step that failed, through its
   `onResume`, or asks a `waiting` run's `reconcile` again.
 - `stop(runId)` aborts the step's `signal` and resolves once the stop is sent, not once the run has
