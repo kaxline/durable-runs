@@ -10,35 +10,73 @@
   },
   "homepage": "https://github.com/JournoLabs/__REPO__#readme",
   "bugs": "https://github.com/JournoLabs/__REPO__/issues",
-  "keywords": ["durable", "workflow", "journal", "indexeddb", "web-locks", "browser"],
+  "keywords": [
+    "durable",
+    "workflow",
+    "journal",
+    "indexeddb",
+    "web-locks",
+    "browser"
+  ],
   "exports": {
-    ".": "./src/index.ts",
-    "./memory": "./src/stores/memory.ts",
-    "./dexie": "./src/stores/dexie.ts",
-    "./react": "./src/react.ts",
-    "./testing": "./src/testing/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./memory": {
+      "types": "./dist/memory.d.ts",
+      "import": "./dist/memory.js"
+    },
+    "./dexie": {
+      "types": "./dist/dexie.d.ts",
+      "import": "./dist/dexie.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "import": "./dist/react.js"
+    },
+    "./testing": {
+      "types": "./dist/testing.d.ts",
+      "import": "./dist/testing.js"
+    },
+    "./package.json": "./package.json"
   },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
+  "sideEffects": false,
   "scripts": {
-    "test": "bun test test/",
+    "build": "tsup",
+    "test": "bun test test/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "check": "bun run typecheck && bun run test"
+    "check": "bun run typecheck && bun run test",
+    "check:package": "bun run build && node --test test/dist.test.mjs && publint && attw --pack --profile esm-only"
   },
   "peerDependencies": {
     "dexie": "^4.4.6",
     "react": "^19.0.0"
   },
   "peerDependenciesMeta": {
-    "dexie": { "optional": true },
-    "react": { "optional": true }
+    "dexie": {
+      "optional": true
+    },
+    "react": {
+      "optional": true
+    }
   },
   "devDependencies": {
+    "@arethetypeswrong/cli": "^0.18.6",
     "@types/bun": "1.4.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "dexie": "^4.4.6",
     "fake-indexeddb": "^6.0.0",
+    "publint": "^0.3.25",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "tsup": "^9.0.0",
     "typescript": "^5.9.3"
   }
 }
