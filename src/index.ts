@@ -1,7 +1,7 @@
 export { createRuns, defineRun, Runs, type CreateRunsOptions } from './engine'
 export { decodeValue, encodeValue, RunValueError } from './encoding'
 export { createLockTable, webLocks } from './locks'
-export { isLive, LIVE_STATUSES } from './types'
+export { isLive, LIVE_STATUSES, matchesFilter, pruneCutoff, WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from './types'
 export type {
   Encoded,
   ErrorRow,
@@ -26,4 +26,5 @@ export type {
   StepRetry,
   StepRow,
   StepScope,
+  WaitingFor,
 } from './types'

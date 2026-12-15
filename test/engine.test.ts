@@ -4,6 +4,7 @@ import { createLockTable } from '../src/locks'
 import { memoryStore } from '../src/stores/memory'
 import { crashMatrix, EffectLedger } from '../src/testing'
 import type { RunBus, RunBusMessage, RunDefinition, RunEvent, RunStore } from '../src/types'
+import { WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from '../src/types'
 import { threeStepRun } from './fixtures'
 
 const noRetry = { default: [], completed: [] }
@@ -335,7 +336,7 @@ describe('onResume', () => {
     await second.ready
     const parked = await second.wait(id)
     expect(parked.status).toBe('waiting')
-    expect(parked.waitingFor).toBe('answer')
+    expect(parked.waitingFor).toBe(WAITING_FOR_ANSWER)
     expect(attempts).toBe(1)
 
     answer = true
@@ -487,6 +488,52 @@ describe('waiting', () => {
     await runs.settled()
     await runs.abandon(id)
     expect((await runs.get(id))?.run.status).toBe('interrupted')
+  })
+})
+
+describe('resources', () => {
+  test('a resource can’t take the name of a wait only retry() leaves', () => {
+    // Journaled rows hold these strings, so they are part of the format.
+    expect(WAITING_FOR_ANSWER).toBe('answer')
+    expect(WAITING_FOR_LOCKS).toBe('locks')
+    for (const name of [WAITING_FOR_ANSWER, WAITING_FOR_LOCKS]) {
+      expect(() => engine([], { resources: { [name]: () => 'x' } })).toThrow(name)
+    }
+  })
+})
+
+describe('Dismiss', () => {
+  test('sets dismissedAt on an ended run and leaves updatedAt', async () => {
+    let clock = 1000
+    const runs = engine([once('fails', async () => Promise.reject(new Error('no')))], { now: () => clock })
+    const { id } = await runs.start('fails', {})
+    await runs.wait(id)
+    await runs.settled()
+    const ended = (await runs.get(id))!.run
+    clock = 5000
+    await runs.dismiss(id)
+    const after = (await runs.get(id))!.run
+    expect(after.dismissedAt).toBe(5000)
+    expect(after.updatedAt).toBe(ended.updatedAt)
+    expect(after.status).toBe('failed')
+  })
+
+  test('does nothing while another owner holds the run’s lock', async () => {
+    const table = createLockTable()
+    const runs = engine([once('fails', async () => Promise.reject(new Error('no')))], {
+      locks: table.locksFor('here'),
+    })
+    const { id } = await runs.start('fails', {})
+    await runs.wait(id)
+    await runs.settled()
+    // Another tab between reading the run for Try again and claiming it.
+    const held = await table.locksFor('other').tryHold(`runs:default:${id}`)
+    expect(held).not.toBeNull()
+    await runs.dismiss(id)
+    expect((await runs.get(id))!.run.dismissedAt).toBeUndefined()
+    held!.release()
+    await runs.dismiss(id)
+    expect((await runs.get(id))!.run.dismissedAt).toBeNumber()
   })
 })
 
@@ -689,7 +736,7 @@ describe('tabs', () => {
     )
     const { id } = await runs.start('risky', {})
     const end = await runs.wait(id)
-    expect(end.waitingFor).toBe('locks')
+    expect(end.waitingFor).toBe(WAITING_FOR_LOCKS)
     expect(attempts).toBe(0)
     expect(events.map((event) => event.type)).toContain('locks.unavailable')
   })
@@ -705,7 +752,7 @@ describe('tabs', () => {
     )
     const first = engine([definition], { store, locks: createLockTable({ exclusive: false }).locksFor('tab') })
     const { id } = await first.start('risky', {})
-    expect((await first.wait(id)).waitingFor).toBe('locks')
+    expect((await first.wait(id)).waitingFor).toBe(WAITING_FOR_LOCKS)
     first.close()
 
     const second = engine([definition], { store })
@@ -774,6 +821,39 @@ describe('storage failures', () => {
     const runs = engine([], { store: broken, onEvent: (event) => events.push(event) })
     await runs.ready
     expect(events.map((event) => event.type)).toContain('restore.failed')
+  })
+
+  test('a refresh that can’t list is reported, wait still resolves, and the next change refreshes', async () => {
+    const events: RunEvent[] = []
+    const inner = memoryStore()
+    let failing = false
+    const flaky: RunStore = {
+      ...inner,
+      list: (filter) => (failing ? Promise.reject(new Error('corrupt')) : inner.list(filter)),
+    }
+    const runs = engine([once('plain', async () => 1)], { store: flaky, onEvent: (event) => events.push(event) })
+    await runs.ready
+    failing = true
+    const { id } = await runs.start('plain', {})
+    expect((await runs.wait(id)).status).toBe('completed')
+    await runs.settled()
+    const failed = events.filter((event) => event.type === 'restore.failed')
+    expect(failed.length).toBeGreaterThan(0)
+    expect((failed[0]!.error as Error).message).toBe('corrupt')
+    expect(runs.snapshot()).toEqual([])
+
+    failing = false
+    await runs.dismiss(id)
+    await runs.settled()
+    expect(runs.snapshot().map((run) => run.id)).toEqual([id])
+  })
+
+  test('wait rejects when the store can’t read the run', async () => {
+    const inner = memoryStore()
+    const broken: RunStore = { ...inner, get: () => Promise.reject(new Error('unreadable')) }
+    const runs = engine([], { store: broken })
+    await runs.ready
+    await expect(runs.wait('any')).rejects.toThrow('unreadable')
   })
 
   test('the completed write retries for longer than the started write', async () => {
@@ -856,7 +936,7 @@ describe('the crash matrix', () => {
         }),
       input: {},
       exactlyOnce: ['send'],
-      acceptEnd: (end) => end.run.waitingFor === 'answer',
+      acceptEnd: (end) => end.run.waitingFor === WAITING_FOR_ANSWER,
     })
   })
 })

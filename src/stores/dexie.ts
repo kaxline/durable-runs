@@ -1,6 +1,6 @@
 import Dexie, { type Table } from 'dexie'
 import type { RunFilter, RunRow, RunStore, StepRow } from '../types'
-import { isLive, LIVE_STATUSES } from '../types'
+import { isLive, LIVE_STATUSES, matchesFilter, pruneCutoff } from '../types'
 
 type StepEntry = StepRow & { runId: string }
 type BlobEntry = { runId: string; blobId: string; bytes: ArrayBuffer; type: string; createdAt: number }
@@ -78,14 +78,7 @@ export function dexieStore(options: DexieStoreOptions = {}): RunStore {
           : filter.live
             ? db.runs.where('status').anyOf([...LIVE_STATUSES])
             : db.runs.toCollection()
-      return collection
-        .filter(
-          (run) =>
-            (filter.live === undefined || isLive(run.status) === filter.live) &&
-            (filter.kind === undefined || run.kind === filter.kind) &&
-            (filter.scope === undefined || run.scope === filter.scope),
-        )
-        .toArray()
+      return collection.filter((run) => matchesFilter(run, filter)).toArray()
     },
     putBlob: async (runId, blobId, blob) => {
       const bytes = await blob.arrayBuffer()
@@ -100,9 +93,8 @@ export function dexieStore(options: DexieStoreOptions = {}): RunStore {
         const rows = await db.runs.toArray()
         const gone = rows
           .filter((run) => {
-            if (isLive(run.status)) return false
-            const failed = run.status === 'failed' || run.status === 'interrupted'
-            return run.updatedAt < (failed ? before.failed : before.terminal)
+            const cutoff = pruneCutoff(run, before)
+            return cutoff !== null && run.updatedAt < cutoff
           })
           .map((run) => run.id)
         await db.runs.bulkDelete(gone)

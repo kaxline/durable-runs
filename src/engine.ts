@@ -23,7 +23,7 @@ import type {
   StepRow,
   StepScope,
 } from './types'
-import { isLive } from './types'
+import { isLive, WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from './types'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const COMPLETED_KEEP_MS = DAY_MS
@@ -36,7 +36,10 @@ const COMPLETED_WRITE_RETRY_MS = [50, 250, 1000, 4000]
 export type CreateRunsOptions = {
   store: RunStore
   definitions: RunDefinition[]
-  /** Each returns the resource, or null when there isn't one yet. Never journaled. */
+  /**
+   * Each returns the resource, or null when there isn't one yet. Never journaled. A key may not be
+   * `WAITING_FOR_ANSWER` or `WAITING_FOR_LOCKS`.
+   */
   resources?: Record<string, () => unknown>
   /** Runs outside the current scope are left alone. */
   scope?: () => string
@@ -109,6 +112,35 @@ function delay(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+/**
+ * Runs `fn` one at a time. A call while one is in flight marks it to run once more when that one
+ * ends, unless `closed` says the engine has closed, and returns the one in flight.
+ */
+function coalesced(fn: () => Promise<void>, closed: () => boolean) {
+  let running: Promise<void> | null = null
+  let again = false
+  const run = (): Promise<void> => {
+    if (running) {
+      again = true
+      return running
+    }
+    running = fn().finally(() => {
+      running = null
+      if (again && !closed()) {
+        again = false
+        void run()
+      }
+    })
+    return running
+  }
+  return {
+    run,
+    get running() {
+      return running
+    },
+  }
+}
+
 export function createRuns(options: CreateRunsOptions) {
   return new Runs(options)
 }
@@ -131,10 +163,25 @@ export class Runs {
   private waiters = new Map<string, AbortController>()
   private listeners = new Set<() => void>()
   private views: RunView[] = []
-  private refreshing: Promise<void> | null = null
-  private refreshAgain = false
-  private sweeping: Promise<void> | null = null
-  private sweepAgain = false
+  private sweeps = coalesced(
+    () => this.sweepOnce().catch((error) => this.emit({ type: 'restore.failed', error })),
+    () => this.closed,
+  )
+  private refreshes = coalesced(
+    () =>
+      this.store
+        .list({ scope: this.scope() })
+        .then((rows) => this.toViews(rows))
+        .then((views) => {
+          this.views = views
+        })
+        .catch((error) => this.emit({ type: 'restore.failed', error }))
+        // Even after a failed read: `wait` reads the run itself, and the snapshot is unchanged.
+        .finally(() => {
+          for (const listener of this.listeners) listener()
+        }),
+    () => this.closed,
+  )
   private lastPrune = 0
   private closed = false
   private unsubscribeBus: (() => void) | undefined
@@ -147,6 +194,11 @@ export class Runs {
     this.store = options.store
     for (const definition of options.definitions) this.definitions.set(definition.kind, definition)
     this.resources = options.resources ?? {}
+    for (const reserved of [WAITING_FOR_ANSWER, WAITING_FOR_LOCKS]) {
+      if (Object.hasOwn(this.resources, reserved)) {
+        throw new Error(`A resource can't be named ${reserved}: waitingFor uses it for a run parked by the engine`)
+      }
+    }
     this.scope = options.scope ?? (() => '')
     this.redact = new Set(options.redactKeys ?? [])
     this.emit = (event) => {
@@ -235,7 +287,7 @@ export class Runs {
 
   /**
    * Resolves when the run stops being `pending` or `running`, in this tab or another. With `ended`,
-   * it also waits out `waiting`.
+   * it also waits out `waiting`. Rejects if the run is missing or the store can't read it.
    */
   wait(runId: string, options: { ended?: boolean } = {}): Promise<RunRow> {
     return new Promise((resolve, reject) => {
@@ -251,7 +303,10 @@ export class Runs {
               resolve(found.run)
             }
           })
-          .catch(() => {})
+          .catch((error) => {
+            unsubscribe()
+            reject(error)
+          })
       }
       const unsubscribe = this.subscribe(check)
       check()
@@ -285,13 +340,13 @@ export class Runs {
     await this.endIdleRun(runId, 'interrupted', ['waiting', 'failed'])
   }
 
+  /** Sets `dismissedAt` on an ended run. Leaves `updatedAt`, so pruning still goes by when it ended. */
   async dismiss(runId: string): Promise<void> {
-    const found = await this.store.get(runId)
-    if (!found || isLive(found.run.status)) return
-    const { claim } = found.run
-    if (!(await this.store.claim(runId, claim))) return
-    await this.store.write(runId, claim + 1, { run: { dismissedAt: this.now(), updatedAt: found.run.updatedAt } })
-    this.changed()
+    await this.moveIdle(
+      runId,
+      (status) => !isLive(status),
+      (run) => ({ dismissedAt: this.now(), updatedAt: run.updatedAt }),
+    )
   }
 
   /** A resource has arrived: resumes the runs waiting on it. */
@@ -318,15 +373,15 @@ export class Runs {
   /** Resolves when nothing is executing in this tab. */
   async settled(): Promise<void> {
     await this.ready
-    while (this.executions.size > 0 || this.starting.size > 0 || this.sweeping) {
+    while (this.executions.size > 0 || this.starting.size > 0 || this.sweeps.running) {
       await Promise.allSettled([
         ...[...this.executions.values()].map((execution) => execution.done),
         ...this.starting.values(),
-        ...(this.sweeping ? [this.sweeping] : []),
+        ...(this.sweeps.running ? [this.sweeps.running] : []),
       ])
     }
     // A refresh can start another as it ends; readers should see the last one.
-    while (this.refreshing) await this.refreshing
+    while (this.refreshes.running) await this.refreshes.running
   }
 
   close(): void {
@@ -342,20 +397,7 @@ export class Runs {
 
   /** Claims every in-scope live run with a free lock, and queues behind the ones held elsewhere. */
   sweep(): Promise<void> {
-    if (this.sweeping) {
-      this.sweepAgain = true
-      return this.sweeping
-    }
-    this.sweeping = this.sweepOnce()
-      .catch((error) => this.emit({ type: 'restore.failed', error }))
-      .finally(() => {
-        this.sweeping = null
-        if (this.sweepAgain && !this.closed) {
-          this.sweepAgain = false
-          void this.sweep()
-        }
-      })
-    return this.sweeping
+    return this.sweeps.run()
   }
 
   private async sweepOnce(): Promise<void> {
@@ -376,7 +418,7 @@ export class Runs {
   /** A run parked for `locks` by a host without exclusive locks can go on under one that has them. */
   private async canResume(waitingFor: string | null | undefined): Promise<boolean> {
     if (!waitingFor) return false
-    if (waitingFor === 'locks') return this.locks.exclusive
+    if (waitingFor === WAITING_FOR_LOCKS) return this.locks.exclusive
     return this.hasResource(waitingFor)
   }
 
@@ -501,11 +543,7 @@ export class Runs {
     try {
       if (stored.version < definition.version) {
         const steps = [...execution.steps.values()]
-        if (!(await definition.migrate?.(stored, steps))) {
-          await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
-          this.emit({ type: 'run.finished', runId, status: 'interrupted' })
-          return
-        }
+        if (!(await definition.migrate?.(stored, steps))) await this.interrupt(execution)
       }
       await this.commit(execution, {
         run: this.patch({
@@ -601,6 +639,13 @@ export class Runs {
     throw new Halt()
   }
 
+  private async interrupt(execution: Execution, step?: string): Promise<never> {
+    await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
+    this.emit({ type: 'run.finished', runId: execution.runId, ...(step !== undefined ? { step } : {}), status: 'interrupted' })
+    execution.halt = { kind: 'recorded' }
+    throw new Halt()
+  }
+
   private contextFor(execution: Execution): RunContext {
     const ctx: RunContext = {
       runId: execution.runId,
@@ -640,7 +685,7 @@ export class Runs {
     }
 
     if (typeof options.onResume === 'object' && !this.locks.exclusive) {
-      return this.park(execution, 'locks', key)
+      return this.park(execution, WAITING_FOR_LOCKS, key)
     }
 
     let retriesLeft = options.onResume === 'stop' ? 0 : (options.retry?.attempts ?? 0)
@@ -689,10 +734,7 @@ export class Runs {
     if (onResume === 'stop') {
       // A failure the body reported leaves Try again to the author; a cut-off attempt can't be repeated.
       if (row.status === 'failed') return null
-      await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
-      this.emit({ type: 'run.finished', runId: execution.runId, step: row.key, status: 'interrupted' })
-      execution.halt = { kind: 'recorded' }
-      throw new Halt()
+      return this.interrupt(execution, row.key)
     }
 
     const checkpoints = await this.decodeAll(execution.runId, row.checkpoints)
@@ -705,7 +747,7 @@ export class Runs {
       execution.halt = { kind: 'step-failed', step: row.key, error: errorRow(error) }
       throw new Halt()
     }
-    if (answer.happened === 'unknown') return this.park(execution, 'answer', row.key)
+    if (answer.happened === 'unknown') return this.park(execution, WAITING_FOR_ANSWER, row.key)
     if (answer.happened === false) return null
     const finished: StepRow = {
       key: row.key,
@@ -799,20 +841,31 @@ export class Runs {
   /* ---------------------------------------------------------------- idle runs */
 
   /** Ends a run nobody is executing. False if another tab holds it. */
-  private async endIdleRun(runId: string, status: RunStatus, from?: RunStatus[]): Promise<boolean> {
+  private endIdleRun(runId: string, status: RunStatus, from?: RunStatus[]): Promise<boolean> {
+    return this.moveIdle(
+      runId,
+      (current) => (from ? from.includes(current) : isLive(current)),
+      () => this.patch({ status, currentStep: null, waitingFor: null }),
+    )
+  }
+
+  /**
+   * Changes a run nobody is executing, under its lock, so it can't land between another tab's read
+   * and claim. False if another tab holds the lock; true otherwise, whether or not the run moved.
+   */
+  private async moveIdle(
+    runId: string,
+    allowed: (status: RunStatus) => boolean,
+    patch: (run: RunRow) => Partial<RunRow>,
+  ): Promise<boolean> {
     const held = await this.locks.tryHold(this.lockName(runId))
     if (!held) return false
     try {
       const found = await this.store.get(runId)
-      if (!found) return true
-      const allowed = from ? from.includes(found.run.status) : isLive(found.run.status)
-      if (!allowed) return true
+      if (!found || !allowed(found.run.status)) return true
       const { claim } = found.run
       if (!(await this.store.claim(runId, claim))) return true
-      await this.store.write(runId, claim + 1, {
-        run: this.patch({ status, currentStep: null, waitingFor: null }),
-      })
-      this.changed()
+      if (await this.store.write(runId, claim + 1, { run: patch(found.run) })) this.changed()
       return true
     } finally {
       held.release()
@@ -856,25 +909,11 @@ export class Runs {
     this.refresh()
   }
 
+  /**
+   * Rereads the current scope's runs for `snapshot`, then tells subscribers. A failed read keeps the
+   * last views, says so, and still tells them, so `wait` doesn't hang on a store that can't list.
+   */
   private refresh(): void {
-    if (this.refreshing) {
-      this.refreshAgain = true
-      return
-    }
-    this.refreshing = this.store
-      .list({ scope: this.scope() })
-      .then((rows) => this.toViews(rows))
-      .then((views) => {
-        this.views = views
-        for (const listener of this.listeners) listener()
-      })
-      .catch(() => {})
-      .finally(() => {
-        this.refreshing = null
-        if (this.refreshAgain) {
-          this.refreshAgain = false
-          this.refresh()
-        }
-      })
+    void this.refreshes.run()
   }
 }

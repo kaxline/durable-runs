@@ -1,5 +1,5 @@
 import type { RunChange, RunFilter, RunRow, RunStore, StepRow } from '../types'
-import { LIVE_STATUSES } from '../types'
+import { LIVE_STATUSES, matchesFilter, pruneCutoff } from '../types'
 
 /** A prepared statement, as better-sqlite3, `node:sqlite` and `bun:sqlite` all have it. */
 export interface SqliteStatement {
@@ -22,7 +22,6 @@ export type SqliteStoreOptions = {
 type RunEntry = { data: string; claim: number }
 
 const LIVE_SQL = LIVE_STATUSES.map((status) => `'${status}'`).join(', ')
-const FAILED_SQL = `'failed', 'interrupted'`
 
 /**
  * A store in a SQLite database the host opened. The host owns the handle and its pragmas; the store
@@ -69,7 +68,7 @@ export function sqliteStore(db: SqliteDatabase, options: SqliteStoreOptions = {}
     open: async () => {
       db.exec(`CREATE TABLE IF NOT EXISTS ${runs} (
         id TEXT PRIMARY KEY, claim INTEGER NOT NULL, kind TEXT NOT NULL, dedupe_key TEXT,
-        status TEXT NOT NULL, scope TEXT NOT NULL, updated_at INTEGER NOT NULL, data TEXT NOT NULL)`)
+        status TEXT NOT NULL, scope TEXT NOT NULL, data TEXT NOT NULL)`)
       db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS ${prefix}runs_live_dedupe ON ${runs} (kind, dedupe_key)
         WHERE dedupe_key IS NOT NULL AND status IN (${LIVE_SQL})`)
       db.exec(`CREATE INDEX IF NOT EXISTS ${prefix}runs_scope_status ON ${runs} (scope, status)`)
@@ -83,9 +82,9 @@ export function sqliteStore(db: SqliteDatabase, options: SqliteStoreOptions = {}
     create: async (run) =>
       atomic(() => {
         const inserted = sql(
-          `INSERT OR IGNORE INTO ${runs} (id, claim, kind, dedupe_key, status, scope, updated_at, data)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-        ).run(run.id, run.claim, run.kind, run.dedupeKey ?? null, run.status, run.scope, run.updatedAt, JSON.stringify(run))
+          `INSERT OR IGNORE INTO ${runs} (id, claim, kind, dedupe_key, status, scope, data)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ).run(run.id, run.claim, run.kind, run.dedupeKey ?? null, run.status, run.scope, JSON.stringify(run))
         if (Number(inserted.changes) === 1) return run
         const live = sql(
           `SELECT data, claim FROM ${runs} WHERE kind = ? AND dedupe_key = ? AND status IN (${LIVE_SQL})`,
@@ -103,9 +102,8 @@ export function sqliteStore(db: SqliteDatabase, options: SqliteStoreOptions = {}
         if (!entry || Number(entry.claim) !== claim) return false
         if (change.run) {
           const next = { ...parseRun(entry), ...change.run, claim }
-          sql(`UPDATE ${runs} SET status = ?, updated_at = ?, data = ? WHERE id = ?`).run(
+          sql(`UPDATE ${runs} SET status = ?, data = ? WHERE id = ?`).run(
             next.status,
-            next.updatedAt,
             JSON.stringify(next),
             runId,
           )
@@ -141,8 +139,9 @@ export function sqliteStore(db: SqliteDatabase, options: SqliteStoreOptions = {}
         params.push(filter.scope)
       }
       const clause = where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''
+      // SQL narrows by the indexed columns; the shared rule decides, subjects included.
       const rows = (sql(`SELECT data, claim FROM ${runs}${clause}`).all(...params) as RunEntry[]).map(parseRun)
-      return filter.subject === undefined ? rows : rows.filter((run) => run.subjects.includes(filter.subject!))
+      return rows.filter((run) => matchesFilter(run, filter))
     },
 
     putBlob: async (runId, blobId, blob) => {
@@ -166,10 +165,13 @@ export function sqliteStore(db: SqliteDatabase, options: SqliteStoreOptions = {}
 
     prune: async (before) => {
       atomic(() => {
-        const ended = `(status IN (${FAILED_SQL}) AND updated_at < ?)
-          OR (status NOT IN (${FAILED_SQL}) AND status NOT IN (${LIVE_SQL}) AND updated_at < ?)`
-        sql(`DELETE FROM ${steps} WHERE run_id IN (SELECT id FROM ${runs} WHERE ${ended})`).run(before.failed, before.terminal)
-        sql(`DELETE FROM ${runs} WHERE ${ended}`).run(before.failed, before.terminal)
+        const ended = sql(`SELECT data, claim FROM ${runs} WHERE status NOT IN (${LIVE_SQL})`).all() as RunEntry[]
+        for (const run of ended.map(parseRun)) {
+          const cutoff = pruneCutoff(run, before)
+          if (cutoff === null || run.updatedAt >= cutoff) continue
+          sql(`DELETE FROM ${steps} WHERE run_id = ?`).run(run.id)
+          sql(`DELETE FROM ${runs} WHERE id = ?`).run(run.id)
+        }
         sql(`DELETE FROM ${blobs} WHERE created_at < ? AND run_id NOT IN (SELECT id FROM ${runs})`).run(
           Math.max(before.failed, before.terminal),
         )

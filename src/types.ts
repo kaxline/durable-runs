@@ -16,6 +16,40 @@ export function isLive(status: RunStatus): boolean {
   return LIVE_STATUSES.includes(status)
 }
 
+/** Whether a run passes a list filter. Every store and `useRuns` apply this one rule. */
+export function matchesFilter(run: RunRow, filter: RunFilter): boolean {
+  return (
+    (filter.live === undefined || isLive(run.status) === filter.live) &&
+    (filter.kind === undefined || run.kind === filter.kind) &&
+    (filter.scope === undefined || run.scope === filter.scope) &&
+    (filter.subject === undefined || run.subjects.includes(filter.subject))
+  )
+}
+
+/**
+ * The `updatedAt` before which `prune` removes an ended run: `failed` for failed and interrupted
+ * runs, `terminal` for the rest. Null for a live run, which is never pruned.
+ */
+export function pruneCutoff(run: RunRow, before: { terminal: number; failed: number }): number | null {
+  if (isLive(run.status)) return null
+  return run.status === 'failed' || run.status === 'interrupted' ? before.failed : before.terminal
+}
+
+/**
+ * `waitingFor` of a run whose reconcile answered `unknown`. Only `retry()` leaves it: no resource
+ * arrives for it, so no sweep or nudge resumes the run.
+ */
+export const WAITING_FOR_ANSWER = 'answer'
+
+/**
+ * `waitingFor` of a run parked at a reconcile step because locks aren't exclusive (no
+ * `navigator.locks`). `retry()` leaves it, and so does a sweep by a host whose locks are exclusive.
+ */
+export const WAITING_FOR_LOCKS = 'locks'
+
+/** A resource name, or one of the two waits the engine parks a run in. No resource may use those names. */
+export type WaitingFor = typeof WAITING_FOR_ANSWER | typeof WAITING_FOR_LOCKS | (string & {})
+
 export type ErrorRow = { name: string; message: string }
 
 export type RunRow = {
@@ -32,8 +66,11 @@ export type RunRow = {
   dedupeKey?: string
   input?: Encoded
   output?: Encoded
-  /** The resource a `waiting` run needs, or `answer` when a reconcile couldn't tell. */
-  waitingFor?: string | null
+  /**
+   * The resource a `waiting` run needs, `WAITING_FOR_ANSWER` when a reconcile couldn't tell, or
+   * `WAITING_FOR_LOCKS` when a reconcile step met non-exclusive locks.
+   */
+  waitingFor?: WaitingFor | null
   currentStep?: { key: string; attempt: number; startedAt: number } | null
   failedStep?: string | null
   error?: ErrorRow | null
