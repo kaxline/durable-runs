@@ -3,7 +3,7 @@
   "configVersion": 1,
   "workspaces": {
     "": {
-      "name": "@permapress/runs",
+      "name": "durable-runs",
       "devDependencies": {
         "@arethetypeswrong/cli": "^0.18.6",
         "@types/bun": "1.4.5",

@@ -1,4 +1,4 @@
-# __PKG__
+# durable-runs
 
 A step journal for work in the browser that takes several steps and may outlive the page. Each
 step's start, result and checkpoints are written to a journal in IndexedDB (or a store of your
@@ -11,7 +11,7 @@ work stops when the last tab closes and continues when one opens again.
 ## Install
 
 ```sh
-npm install __PKG__
+npm install durable-runs
 ```
 
 The package is ESM only and has five entry points. Two of them need a peer dependency, which you
@@ -19,11 +19,11 @@ install yourself.
 
 | entry | what it holds | needs |
 | --- | --- | --- |
-| `__PKG__` | `defineRun`, `createRuns`, the types, value encoding, locks | nothing |
-| `__PKG__/memory` | `memoryStore`, not durable, for tests and as a fallback | nothing |
-| `__PKG__/dexie` | `dexieStore`, on IndexedDB | `dexie` `^4.4.6` |
-| `__PKG__/react` | `useRuns` and `useRun` | `react` `^19.0.0` |
-| `__PKG__/testing` | `storeContract`, `crashMatrix`, `EffectLedger` | nothing |
+| `durable-runs` | `defineRun`, `createRuns`, the types, value encoding, locks | nothing |
+| `durable-runs/memory` | `memoryStore`, not durable, for tests and as a fallback | nothing |
+| `durable-runs/dexie` | `dexieStore`, on IndexedDB | `dexie` `^4.4.6` |
+| `durable-runs/react` | `useRuns` and `useRun` | `react` `^19.0.0` |
+| `durable-runs/testing` | `storeContract`, `crashMatrix`, `EffectLedger` | nothing |
 
 The core uses only web platform APIs (IndexedDB through the store, Web Locks, BroadcastChannel,
 `crypto.randomUUID`) and touches none of them at import time, so it can be imported during SSR or
@@ -35,7 +35,7 @@ A run definition is a plain async function. Each piece of work that has an effec
 enough to be worth not repeating, goes in a step:
 
 ```ts
-import { defineRun } from '__PKG__'
+import { defineRun } from 'durable-runs'
 
 type ImportInput = { url: string; itemId: string }
 
@@ -117,7 +117,7 @@ decides with Try again (`runs.retry`, which asks `reconcile` again) or by giving
 (`runs.abandon`). A reconcile that throws fails the run without running the body.
 
 ```ts
-import { defineRun } from '__PKG__'
+import { defineRun } from 'durable-runs'
 
 export const submitOrder = defineRun({
   kind: 'submit-order',
@@ -165,7 +165,7 @@ Some runs need something that can't be journaled and may not be there on resume:
 session, a connected wallet, a permission. `ctx.need(name)` asks the host for it:
 
 ```ts
-import { defineRun } from '__PKG__'
+import { defineRun } from 'durable-runs'
 
 export const publishPost = defineRun({
   kind: 'publish-post',
@@ -190,8 +190,8 @@ always gets a fresh one. Asking for a name the host didn't register fails the ru
 `createRuns` is called once per page, above anything that reads runs:
 
 ```ts
-import { createRuns } from '__PKG__'
-import { dexieStore } from '__PKG__/dexie'
+import { createRuns } from 'durable-runs'
+import { dexieStore } from 'durable-runs/dexie'
 
 const runs = createRuns({
   store: dexieStore({ name: 'my-app-runs' }),
@@ -255,11 +255,11 @@ after they ended, `failed` and `interrupted` runs after a week. `waiting` runs a
 
 ### React
 
-`__PKG__/react` reads the host through `useSyncExternalStore`:
+`durable-runs/react` reads the host through `useSyncExternalStore`:
 
 ```tsx
-import type { Runs } from '__PKG__'
-import { useRun, useRuns } from '__PKG__/react'
+import type { Runs } from 'durable-runs'
+import { useRun, useRuns } from 'durable-runs/react'
 
 function RunningList({ runs }: { runs: Runs }) {
   const live = useRuns(runs, { live: true })
@@ -356,14 +356,14 @@ store must keep these promises:
 - A committed write is visible to the next read from any tab.
 - `prune` removes a run's steps and blobs with it, and blobs whose run never landed.
 
-`storeContract` from `__PKG__/testing` checks these from outside, with two limits: it can't observe
+`storeContract` from `durable-runs/testing` checks these from outside, with two limits: it can't observe
 an all-or-nothing `write`, and it calls `create` with a duplicate `dedupeKey` one call after the
 other, so a dedupe that isn't atomic with the insert still passes. Racing `claim` calls are
 checked. It is a list of checks with no test framework attached. Each check gets two handles on one
 backend, as two tabs would have:
 
 ```ts
-import { storeContract } from '__PKG__/testing'
+import { storeContract } from 'durable-runs/testing'
 import { test } from 'bun:test'
 
 for (const check of storeContract) {
@@ -390,8 +390,8 @@ The definition is built around an `EffectLedger`, which stands in for the world:
 record their effects in it, and it survives the simulated crash.
 
 ```ts
-import { defineRun } from '__PKG__'
-import { crashMatrix, EffectLedger } from '__PKG__/testing'
+import { defineRun } from 'durable-runs'
+import { crashMatrix, EffectLedger } from 'durable-runs/testing'
 
 const cases = await crashMatrix({
   definition: (ledger: EffectLedger) =>
