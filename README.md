@@ -86,7 +86,7 @@ before the row that names them.
 
 Anything else is refused with a `RunValueError` when it is written, with the same message on every
 store: functions, class instances (`Map`, `URL`, an SDK client), `NaN` and `Infinity`, circular
-values and array holes. Object keys whose value is `undefined` are dropped. A refused input makes
+values, and `undefined` or holes in arrays. Object keys whose value is `undefined` are dropped. A refused input makes
 `start` reject; a refused step result fails the run at that step.
 
 A run holds ids, never live objects. Functions, clients and wallets come from variables the
@@ -216,7 +216,8 @@ The options:
 - `definitions` are the kinds this page can run. A live run of a kind not listed is left alone.
 - `resources` are the functions behind `ctx.need`.
 - `scope` names whose runs this page should touch, such as the signed-in account. Runs started under
-  another scope aren't listed and aren't resumed, so one account's work never resumes under another.
+  another scope aren't resumed, so one account's work never resumes under another, and `list`
+  leaves them out unless its filter names a `scope` of its own.
 - `redactKeys` are object keys stripped from every value before it is written, at any depth. A
   stripped value is absent on replay, so a later step that needs it gets it from `ctx.need`.
 - `onEvent` receives `run.started`, `run.finished`, `run.parked`, `run.unknown_kind`,
@@ -225,7 +226,7 @@ The options:
 - `namespace` (default `'default'`) is part of the lock and channel names; pages that share an
   origin but not their runs use different namespaces.
 - `locks`, `bus` and `now` replace Web Locks, the BroadcastChannel and the clock. Tests use
-  `createLockTable()` and `bus: null`.
+  `createLockTable().locksFor('tab')` and `bus: null`.
 
 The methods:
 
@@ -233,15 +234,16 @@ The methods:
   `dedupeKey`, a second `start` of the same kind and key returns the run that is still live instead
   of creating another. `subjects` are ids the run touches, for finding its runs from a record.
 - `list(filter)` returns the current scope's runs, newest first, filtered by `live`, `kind` or
-  `subject`. Each carries `heldBy` (see [Tabs](#tabs)).
+  `subject`. A `scope` in the filter replaces the current one. Each carries `heldBy` (see [Tabs](#tabs)).
 - `get(runId)` returns the run row and its step rows; `output(runId)` returns the decoded output.
 - `wait(runId)` resolves once the run is no longer `pending` or `running`, in this tab or another;
   `wait(runId, { ended: true })` also waits out `waiting`.
 - `retry(runId)` is Try again: it re-enters a `failed` run at the step that failed, through its
   `onResume`, or asks a `waiting` run's `reconcile` again.
-- `stop(runId)` aborts the step's `signal` and waits for the body to return before writing
-  `stopped`, so `stopped` is never written while an effect is still in flight. If another tab is
-  executing the run, the stop is sent to that tab.
+- `stop(runId)` aborts the step's `signal` and resolves once the stop is sent, not once the run has
+  stopped. The executing tab waits for the body to return before writing `stopped`, so `stopped` is
+  never written while an effect is still in flight; `wait(runId)` resolves when it has been. If
+  another tab is executing the run, the stop is sent to that tab.
 - `abandon(runId)` gives up on a `waiting` or `failed` run; it ends `interrupted`.
 - `dismiss(runId)` marks a finished run as seen (`dismissedAt`), for hiding it from a list.
 - `nudge(resource)` resumes the runs waiting for that resource.
@@ -354,8 +356,10 @@ store must keep these promises:
 - A committed write is visible to the next read from any tab.
 - `prune` removes a run's steps and blobs with it, and blobs whose run never landed.
 
-`storeContract` from `__PKG__/testing` checks all but the first, which can't be observed from
-outside. It is a list of checks with no test framework attached. Each check gets two handles on one
+`storeContract` from `__PKG__/testing` checks these from outside, with two limits: it can't observe
+an all-or-nothing `write`, and it calls `create` with a duplicate `dedupeKey` one call after the
+other, so a dedupe that isn't atomic with the insert still passes. Racing `claim` calls are
+checked. It is a list of checks with no test framework attached. Each check gets two handles on one
 backend, as two tabs would have:
 
 ```ts
@@ -364,8 +368,10 @@ import { test } from 'bun:test'
 
 for (const check of storeContract) {
   test(check.name, async () => {
-    const a = myStore('contract-db')
-    const b = myStore('contract-db')
+    // A fresh database per check: some checks leave live runs behind.
+    const name = `contract-${crypto.randomUUID()}`
+    const a = myStore(name)
+    const b = myStore(name)
     await a.open()
     await b.open()
     await check.run({ a, b })
