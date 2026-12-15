@@ -335,7 +335,7 @@ export class Runs {
     await this.endIdleRun(runId, 'interrupted', ['waiting', 'failed'])
   }
 
-  /** Hides an ended run from the host's lists. Leaves `updatedAt`, so pruning still goes by when it ended. */
+  /** Sets `dismissedAt` on an ended run. Leaves `updatedAt`, so pruning still goes by when it ended. */
   async dismiss(runId: string): Promise<void> {
     await this.moveIdle(
       runId,
