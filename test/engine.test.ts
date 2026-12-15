@@ -4,6 +4,7 @@ import { createLockTable } from '../src/locks'
 import { memoryStore } from '../src/stores/memory'
 import { crashMatrix, EffectLedger } from '../src/testing'
 import type { RunBus, RunBusMessage, RunDefinition, RunEvent, RunStore } from '../src/types'
+import { WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from '../src/types'
 import { threeStepRun } from './fixtures'
 
 const noRetry = { default: [], completed: [] }
@@ -335,7 +336,7 @@ describe('onResume', () => {
     await second.ready
     const parked = await second.wait(id)
     expect(parked.status).toBe('waiting')
-    expect(parked.waitingFor).toBe('answer')
+    expect(parked.waitingFor).toBe(WAITING_FOR_ANSWER)
     expect(attempts).toBe(1)
 
     answer = true
@@ -487,6 +488,17 @@ describe('waiting', () => {
     await runs.settled()
     await runs.abandon(id)
     expect((await runs.get(id))?.run.status).toBe('interrupted')
+  })
+})
+
+describe('resources', () => {
+  test('a resource can’t take the name of a wait only retry() leaves', () => {
+    // Journaled rows hold these strings, so they are part of the format.
+    expect(WAITING_FOR_ANSWER).toBe('answer')
+    expect(WAITING_FOR_LOCKS).toBe('locks')
+    for (const name of [WAITING_FOR_ANSWER, WAITING_FOR_LOCKS]) {
+      expect(() => engine([], { resources: { [name]: () => 'x' } })).toThrow(name)
+    }
   })
 })
 
@@ -724,7 +736,7 @@ describe('tabs', () => {
     )
     const { id } = await runs.start('risky', {})
     const end = await runs.wait(id)
-    expect(end.waitingFor).toBe('locks')
+    expect(end.waitingFor).toBe(WAITING_FOR_LOCKS)
     expect(attempts).toBe(0)
     expect(events.map((event) => event.type)).toContain('locks.unavailable')
   })
@@ -902,7 +914,7 @@ describe('the crash matrix', () => {
         }),
       input: {},
       exactlyOnce: ['send'],
-      acceptEnd: (end) => end.run.waitingFor === 'answer',
+      acceptEnd: (end) => end.run.waitingFor === WAITING_FOR_ANSWER,
     })
   })
 })

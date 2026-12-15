@@ -110,7 +110,7 @@ answers one of three things:
 | --- | --- |
 | `{ happened: true, result }` | the step is `completed` with that result; the body doesn't run |
 | `{ happened: false }` | the body runs again |
-| `{ happened: 'unknown' }` | the run becomes `waiting` with `waitingFor: 'answer'`; nothing is sent |
+| `{ happened: 'unknown' }` | the run becomes `waiting` with `waitingFor: 'answer'` (`WAITING_FOR_ANSWER`); nothing is sent |
 
 A reconcile that can't tell must never repeat the effect: it answers `'unknown'`, and the person
 decides with Try again (`runs.retry`, which asks `reconcile` again) or by giving up
@@ -214,7 +214,8 @@ The options:
 - `store` is where the journal lives. If its `open()` fails, runs carry on in memory and `onEvent`
   receives `store.unavailable`. A store that isn't durable (`memoryStore`) emits the same event.
 - `definitions` are the kinds this page can run. A live run of a kind not listed is left alone.
-- `resources` are the functions behind `ctx.need`.
+- `resources` are the functions behind `ctx.need`. `createRuns` throws on a key named `answer` or
+  `locks`, the two waits only `retry` ends.
 - `scope` names whose runs this page should touch, such as the signed-in account. Runs started under
   another scope aren't resumed, so one account's work never resumes under another, and `list`
   leaves them out unless its filter names a `scope` of its own.
@@ -308,7 +309,8 @@ tab that wakes up after another has taken its run over.
 
 Where `navigator.locks` is missing, `createRuns` grants each lock within the tab and emits
 `locks.unavailable`. Two tabs could then run the same step, so `{ reconcile }` steps don't start:
-the run becomes `waiting` with `waitingFor: 'locks'`. `'repeat'` steps still run.
+the run becomes `waiting` with `waitingFor: 'locks'` (`WAITING_FOR_LOCKS`). `'repeat'` steps still run.
+As with `'answer'`, no sweep or nudge ends this wait; only `runs.retry` does.
 
 ## Versions
 

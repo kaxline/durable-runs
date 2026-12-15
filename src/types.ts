@@ -35,6 +35,21 @@ export function pruneCutoff(run: RunRow, before: { terminal: number; failed: num
   return run.status === 'failed' || run.status === 'interrupted' ? before.failed : before.terminal
 }
 
+/**
+ * `waitingFor` of a run whose reconcile answered `unknown`. Only `retry()` leaves it: no resource
+ * arrives for it, so no sweep or nudge resumes the run.
+ */
+export const WAITING_FOR_ANSWER = 'answer'
+
+/**
+ * `waitingFor` of a run parked at a reconcile step because locks aren't exclusive (no
+ * `navigator.locks`). Only `retry()` leaves it, as with `WAITING_FOR_ANSWER`.
+ */
+export const WAITING_FOR_LOCKS = 'locks'
+
+/** A resource name, or one of the two waits only `retry()` leaves. No resource may use those names. */
+export type WaitingFor = typeof WAITING_FOR_ANSWER | typeof WAITING_FOR_LOCKS | (string & {})
+
 export type ErrorRow = { name: string; message: string }
 
 export type RunRow = {
@@ -51,8 +66,11 @@ export type RunRow = {
   dedupeKey?: string
   input?: Encoded
   output?: Encoded
-  /** The resource a `waiting` run needs, or `answer` when a reconcile couldn't tell. */
-  waitingFor?: string | null
+  /**
+   * The resource a `waiting` run needs, `WAITING_FOR_ANSWER` when a reconcile couldn't tell, or
+   * `WAITING_FOR_LOCKS` when a reconcile step met non-exclusive locks.
+   */
+  waitingFor?: WaitingFor | null
   currentStep?: { key: string; attempt: number; startedAt: number } | null
   failedStep?: string | null
   error?: ErrorRow | null

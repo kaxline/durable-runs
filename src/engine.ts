@@ -23,7 +23,7 @@ import type {
   StepRow,
   StepScope,
 } from './types'
-import { isLive } from './types'
+import { isLive, WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from './types'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const COMPLETED_KEEP_MS = DAY_MS
@@ -36,7 +36,10 @@ const COMPLETED_WRITE_RETRY_MS = [50, 250, 1000, 4000]
 export type CreateRunsOptions = {
   store: RunStore
   definitions: RunDefinition[]
-  /** Each returns the resource, or null when there isn't one yet. Never journaled. */
+  /**
+   * Each returns the resource, or null when there isn't one yet. Never journaled. A key may not be
+   * `WAITING_FOR_ANSWER` or `WAITING_FOR_LOCKS`.
+   */
   resources?: Record<string, () => unknown>
   /** Runs outside the current scope are left alone. */
   scope?: () => string
@@ -186,6 +189,11 @@ export class Runs {
     this.store = options.store
     for (const definition of options.definitions) this.definitions.set(definition.kind, definition)
     this.resources = options.resources ?? {}
+    for (const reserved of [WAITING_FOR_ANSWER, WAITING_FOR_LOCKS]) {
+      if (Object.hasOwn(this.resources, reserved)) {
+        throw new Error(`A resource can't be named ${reserved}: runs waiting for it are left to retry()`)
+      }
+    }
     this.scope = options.scope ?? (() => '')
     this.redact = new Set(options.redactKeys ?? [])
     this.emit = (event) => {
@@ -665,7 +673,7 @@ export class Runs {
     }
 
     if (typeof options.onResume === 'object' && !this.locks.exclusive) {
-      return this.park(execution, 'locks', key)
+      return this.park(execution, WAITING_FOR_LOCKS, key)
     }
 
     let retriesLeft = options.onResume === 'stop' ? 0 : (options.retry?.attempts ?? 0)
@@ -727,7 +735,7 @@ export class Runs {
       execution.halt = { kind: 'step-failed', step: row.key, error: errorRow(error) }
       throw new Halt()
     }
-    if (answer.happened === 'unknown') return this.park(execution, 'answer', row.key)
+    if (answer.happened === 'unknown') return this.park(execution, WAITING_FOR_ANSWER, row.key)
     if (answer.happened === false) return null
     const finished: StepRow = {
       key: row.key,
