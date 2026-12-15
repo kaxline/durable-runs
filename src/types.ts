@@ -43,11 +43,11 @@ export const WAITING_FOR_ANSWER = 'answer'
 
 /**
  * `waitingFor` of a run parked at a reconcile step because locks aren't exclusive (no
- * `navigator.locks`). Only `retry()` leaves it, as with `WAITING_FOR_ANSWER`.
+ * `navigator.locks`). `retry()` leaves it, and so does a sweep by a host whose locks are exclusive.
  */
 export const WAITING_FOR_LOCKS = 'locks'
 
-/** A resource name, or one of the two waits only `retry()` leaves. No resource may use those names. */
+/** A resource name, or one of the two waits the engine parks a run in. No resource may use those names. */
 export type WaitingFor = typeof WAITING_FOR_ANSWER | typeof WAITING_FOR_LOCKS | (string & {})
 
 export type ErrorRow = { name: string; message: string }

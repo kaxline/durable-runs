@@ -740,6 +740,28 @@ describe('tabs', () => {
     expect(attempts).toBe(0)
     expect(events.map((event) => event.type)).toContain('locks.unavailable')
   })
+
+  test('a run parked for locks resumes on a host whose locks are exclusive', async () => {
+    let attempts = 0
+    const store = memoryStore()
+    const definition = once('risky', async (ctx) =>
+      ctx.step('send', { onResume: { reconcile: async () => ({ happened: false }) } }, () => {
+        attempts += 1
+        return 'sent'
+      }),
+    )
+    const first = engine([definition], { store, locks: createLockTable({ exclusive: false }).locksFor('tab') })
+    const { id } = await first.start('risky', {})
+    expect((await first.wait(id)).waitingFor).toBe(WAITING_FOR_LOCKS)
+    first.close()
+
+    const second = engine([definition], { store })
+    await second.settled()
+    const found = await store.get(id)
+    expect(found?.run.status).toBe('completed')
+    expect(found?.run.waitingFor).toBeNull()
+    expect(attempts).toBe(1)
+  })
 })
 
 describe('versions', () => {

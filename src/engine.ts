@@ -61,6 +61,8 @@ export function defineRun<I, O>(definition: RunDefinition<I, O>): RunDefinition<
 function broadcastBus(name: string): RunBus | null {
   if (typeof BroadcastChannel === 'undefined') return null
   const channel = new BroadcastChannel(name)
+  // Node's channel keeps the process alive until closed; unref'd, it still delivers.
+  ;(channel as { unref?: () => void }).unref?.()
   return {
     post: (message) => channel.postMessage(message),
     subscribe: (listener) => {
@@ -194,7 +196,7 @@ export class Runs {
     this.resources = options.resources ?? {}
     for (const reserved of [WAITING_FOR_ANSWER, WAITING_FOR_LOCKS]) {
       if (Object.hasOwn(this.resources, reserved)) {
-        throw new Error(`A resource can't be named ${reserved}: runs waiting for it are left to retry()`)
+        throw new Error(`A resource can't be named ${reserved}: waitingFor uses it for a run parked by the engine`)
       }
     }
     this.scope = options.scope ?? (() => '')
@@ -403,7 +405,7 @@ export class Runs {
     const rows = await this.store.list({ live: true, scope: this.scope() })
     for (const run of rows) {
       if (run.status === 'waiting') {
-        if (run.waitingFor && (await this.hasResource(run.waitingFor))) this.launch(run.id, { force: true })
+        if (await this.canResume(run.waitingFor)) this.launch(run.id, { force: true })
         continue
       }
       this.launch(run.id, {})
@@ -411,6 +413,13 @@ export class Runs {
     await this.prune()
     // Not `changed`: another tab's sweep answers a nudge, and two would nudge each other forever.
     this.refresh()
+  }
+
+  /** A run parked for `locks` by a host without exclusive locks can go on under one that has them. */
+  private async canResume(waitingFor: string | null | undefined): Promise<boolean> {
+    if (!waitingFor) return false
+    if (waitingFor === WAITING_FOR_LOCKS) return this.locks.exclusive
+    return this.hasResource(waitingFor)
   }
 
   private async hasResource(name: string): Promise<boolean> {

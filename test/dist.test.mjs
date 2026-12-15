@@ -1,6 +1,7 @@
 // Runs under `node --test` against the built package, not under Bun: Node's ESM resolver is the
 // strict one, and a consumer importing the package in Vitest's Node mode, Jest or SSR uses it.
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync } from 'node:fs'
 import { test } from 'node:test'
 
@@ -38,6 +39,23 @@ test('a value refused through the memory store is the main entry’s RunValueErr
   })
   await assert.rejects(runs.start('plain', { fn: () => 1 }), (error) => error instanceof RunValueError)
   runs.close()
+})
+
+test('a host on the default bus doesn’t keep a Node process alive', () => {
+  const script = `
+    const { createRuns, defineRun } = await import(${JSON.stringify(new URL('index.js', dist).href)})
+    const { memoryStore } = await import(${JSON.stringify(new URL('memory.js', dist).href)})
+    const runs = createRuns({
+      store: memoryStore(),
+      definitions: [defineRun({ kind: 'plain', version: 1, run: async (ctx) => ctx.step('s', { onResume: 'repeat' }, () => 1) })],
+    })
+    const run = await runs.start('plain', {})
+    console.log((await runs.wait(run.id)).status)
+  `
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10_000 })
+  assert.equal(child.signal, null, 'the process exited on its own')
+  assert.equal(child.status, 0, child.stderr)
+  assert.equal(child.stdout.trim(), 'completed')
 })
 
 test('the engine and the value encoding are built once, shared by every entry', () => {
