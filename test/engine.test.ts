@@ -490,6 +490,41 @@ describe('waiting', () => {
   })
 })
 
+describe('Dismiss', () => {
+  test('sets dismissedAt on an ended run and leaves updatedAt', async () => {
+    let clock = 1000
+    const runs = engine([once('fails', async () => Promise.reject(new Error('no')))], { now: () => clock })
+    const { id } = await runs.start('fails', {})
+    await runs.wait(id)
+    await runs.settled()
+    const ended = (await runs.get(id))!.run
+    clock = 5000
+    await runs.dismiss(id)
+    const after = (await runs.get(id))!.run
+    expect(after.dismissedAt).toBe(5000)
+    expect(after.updatedAt).toBe(ended.updatedAt)
+    expect(after.status).toBe('failed')
+  })
+
+  test('does nothing while another owner holds the run’s lock', async () => {
+    const table = createLockTable()
+    const runs = engine([once('fails', async () => Promise.reject(new Error('no')))], {
+      locks: table.locksFor('here'),
+    })
+    const { id } = await runs.start('fails', {})
+    await runs.wait(id)
+    await runs.settled()
+    // Another tab between reading the run for Try again and claiming it.
+    const held = await table.locksFor('other').tryHold(`runs:default:${id}`)
+    expect(held).not.toBeNull()
+    await runs.dismiss(id)
+    expect((await runs.get(id))!.run.dismissedAt).toBeUndefined()
+    held!.release()
+    await runs.dismiss(id)
+    expect((await runs.get(id))!.run.dismissedAt).toBeNumber()
+  })
+})
+
 describe('Stop', () => {
   test('waits for the step in flight, keeps its result, and writes stopped', async () => {
     const release = deferred()

@@ -283,13 +283,13 @@ export class Runs {
     await this.endIdleRun(runId, 'interrupted', ['waiting', 'failed'])
   }
 
+  /** Hides an ended run from the host's lists. Leaves `updatedAt`, so pruning still goes by when it ended. */
   async dismiss(runId: string): Promise<void> {
-    const found = await this.store.get(runId)
-    if (!found || isLive(found.run.status)) return
-    const { claim } = found.run
-    if (!(await this.store.claim(runId, claim))) return
-    await this.store.write(runId, claim + 1, { run: { dismissedAt: this.now(), updatedAt: found.run.updatedAt } })
-    this.changed()
+    await this.moveIdle(
+      runId,
+      (status) => !isLive(status),
+      (run) => ({ dismissedAt: this.now(), updatedAt: run.updatedAt }),
+    )
   }
 
   /** A resource has arrived: resumes the runs waiting on it. */
@@ -492,11 +492,7 @@ export class Runs {
     try {
       if (stored.version < definition.version) {
         const steps = [...execution.steps.values()]
-        if (!(await definition.migrate?.(stored, steps))) {
-          await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
-          this.emit({ type: 'run.finished', runId, status: 'interrupted' })
-          return
-        }
+        if (!(await definition.migrate?.(stored, steps))) await this.interrupt(execution)
       }
       await this.commit(execution, {
         run: this.patch({
@@ -592,6 +588,13 @@ export class Runs {
     throw new Halt()
   }
 
+  private async interrupt(execution: Execution, step?: string): Promise<never> {
+    await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
+    this.emit({ type: 'run.finished', runId: execution.runId, ...(step !== undefined ? { step } : {}), status: 'interrupted' })
+    execution.halt = { kind: 'recorded' }
+    throw new Halt()
+  }
+
   private contextFor(execution: Execution): RunContext {
     const ctx: RunContext = {
       runId: execution.runId,
@@ -680,10 +683,7 @@ export class Runs {
     if (onResume === 'stop') {
       // A failure the body reported leaves Try again to the author; a cut-off attempt can't be repeated.
       if (row.status === 'failed') return null
-      await this.commit(execution, { run: this.patch({ status: 'interrupted', currentStep: null }) })
-      this.emit({ type: 'run.finished', runId: execution.runId, step: row.key, status: 'interrupted' })
-      execution.halt = { kind: 'recorded' }
-      throw new Halt()
+      return this.interrupt(execution, row.key)
     }
 
     const checkpoints = await this.decodeAll(execution.runId, row.checkpoints)
@@ -790,20 +790,31 @@ export class Runs {
   /* ---------------------------------------------------------------- idle runs */
 
   /** Ends a run nobody is executing. False if another tab holds it. */
-  private async endIdleRun(runId: string, status: RunStatus, from?: RunStatus[]): Promise<boolean> {
+  private endIdleRun(runId: string, status: RunStatus, from?: RunStatus[]): Promise<boolean> {
+    return this.moveIdle(
+      runId,
+      (current) => (from ? from.includes(current) : isLive(current)),
+      () => this.patch({ status, currentStep: null, waitingFor: null }),
+    )
+  }
+
+  /**
+   * Changes a run nobody is executing, under its lock, so it can't land between another tab's read
+   * and claim. False if another tab holds the lock; true otherwise, whether or not the run moved.
+   */
+  private async moveIdle(
+    runId: string,
+    allowed: (status: RunStatus) => boolean,
+    patch: (run: RunRow) => Partial<RunRow>,
+  ): Promise<boolean> {
     const held = await this.locks.tryHold(this.lockName(runId))
     if (!held) return false
     try {
       const found = await this.store.get(runId)
-      if (!found) return true
-      const allowed = from ? from.includes(found.run.status) : isLive(found.run.status)
-      if (!allowed) return true
+      if (!found || !allowed(found.run.status)) return true
       const { claim } = found.run
       if (!(await this.store.claim(runId, claim))) return true
-      await this.store.write(runId, claim + 1, {
-        run: this.patch({ status, currentStep: null, waitingFor: null }),
-      })
-      this.changed()
+      if (await this.store.write(runId, claim + 1, { run: patch(found.run) })) this.changed()
       return true
     } finally {
       held.release()
