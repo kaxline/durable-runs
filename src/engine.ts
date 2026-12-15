@@ -172,9 +172,12 @@ export class Runs {
         .then((rows) => this.toViews(rows))
         .then((views) => {
           this.views = views
-          for (const listener of this.listeners) listener()
         })
-        .catch((error) => this.emit({ type: 'restore.failed', error })),
+        .catch((error) => this.emit({ type: 'restore.failed', error }))
+        // Even after a failed read: `wait` reads the run itself, and the snapshot is unchanged.
+        .finally(() => {
+          for (const listener of this.listeners) listener()
+        }),
     () => this.closed,
   )
   private lastPrune = 0
@@ -897,7 +900,10 @@ export class Runs {
     this.refresh()
   }
 
-  /** Rereads the current scope's runs for `snapshot`. A failed read keeps the last views and says so. */
+  /**
+   * Rereads the current scope's runs for `snapshot`, then tells subscribers. A failed read keeps the
+   * last views, says so, and still tells them, so `wait` doesn't hang on a store that can't list.
+   */
   private refresh(): void {
     void this.refreshes.run()
   }

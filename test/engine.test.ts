@@ -801,7 +801,7 @@ describe('storage failures', () => {
     expect(events.map((event) => event.type)).toContain('restore.failed')
   })
 
-  test('a refresh that can’t list is reported, and the next change refreshes again', async () => {
+  test('a refresh that can’t list is reported, wait still resolves, and the next change refreshes', async () => {
     const events: RunEvent[] = []
     const inner = memoryStore()
     let failing = false
@@ -812,8 +812,8 @@ describe('storage failures', () => {
     const runs = engine([once('plain', async () => 1)], { store: flaky, onEvent: (event) => events.push(event) })
     await runs.ready
     failing = true
-    // Not `wait`: it hears about changes through the refresh that is failing here.
     const { id } = await runs.start('plain', {})
+    expect((await runs.wait(id)).status).toBe('completed')
     await runs.settled()
     const failed = events.filter((event) => event.type === 'restore.failed')
     expect(failed.length).toBeGreaterThan(0)

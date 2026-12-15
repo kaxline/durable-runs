@@ -21,7 +21,8 @@ journal format; each such change is listed here with what to do about it.
 - `dismiss` takes the run's lock and does nothing while another tab holds it. A dismiss could
   land between another tab's `retry()` read and claim, and that retry then did nothing.
 - A refresh of `snapshot` whose `store.list` throws emits `restore.failed`, and stops rerunning
-  once the engine is closed, as a sweep does.
+  once the engine is closed, as a sweep does. Subscribers are still told, so `wait` resolves even
+  while `list` fails; before, it hung.
 - `wait` rejects when the store's `get` throws, instead of staying pending until a later change.
 
 ## 0.0.1
