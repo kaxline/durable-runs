@@ -361,7 +361,7 @@ export class Runs {
     const rows = await this.store.list({ live: true, scope: this.scope() })
     for (const run of rows) {
       if (run.status === 'waiting') {
-        if (run.waitingFor && (await this.hasResource(run.waitingFor))) this.launch(run.id, { force: true })
+        if (await this.canResume(run.waitingFor)) this.launch(run.id, { force: true })
         continue
       }
       this.launch(run.id, {})
@@ -369,6 +369,13 @@ export class Runs {
     await this.prune()
     // Not `changed`: another tab's sweep answers a nudge, and two would nudge each other forever.
     this.refresh()
+  }
+
+  /** A run parked for `locks` by a host without exclusive locks can go on under one that has them. */
+  private async canResume(waitingFor: string | null | undefined): Promise<boolean> {
+    if (!waitingFor) return false
+    if (waitingFor === 'locks') return this.locks.exclusive
+    return this.hasResource(waitingFor)
   }
 
   private async hasResource(name: string): Promise<boolean> {
