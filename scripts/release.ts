@@ -113,7 +113,9 @@ function tagExists(tag: string): { local: boolean; remote: boolean } {
 }
 
 function onNpm(name: string, version: string): boolean {
-  return succeeds('npm', ['view', `${name}@${version}`, 'version'])
+  // npm caches the package's metadata for the registry's max-age (300s), so without
+  // --prefer-online a check after the preflight one can miss a version published since.
+  return succeeds('npm', ['view', `${name}@${version}`, 'version', '--prefer-online'])
 }
 
 /** Waits for `workflow`'s run on `sha` to appear, then watches it; throws when it fails. */
@@ -254,11 +256,11 @@ async function main(argv: string[]): Promise<void> {
   step('Checking npm')
   for (const { pkg } of publishable) {
     let found = false
-    for (let i = 0; i < 12 && !found; i++) {
+    for (let i = 0; i < 24 && !found; i++) {
       found = onNpm(pkg.name!, version)
       if (!found) await sleep(5000)
     }
-    if (!found) throw new Error(`${pkg.name}@${version} is not on npm a minute after the workflow passed`)
+    if (!found) throw new Error(`${pkg.name}@${version} is not on npm 2 minutes after the workflow passed; check the workflow log`)
     console.log(`${pkg.name}@${version} is on npm`)
   }
 
