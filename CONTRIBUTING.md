@@ -27,6 +27,24 @@ behaviour (locks, tabs, storage) should say which of the checks in
 shapes is a breaking change for anyone with their own store or with journals already in browsers,
 so open an issue first.
 
+## Releasing
+
+Run `bun run release` from a clean checkout of `main`. It sets the next patch version in every
+tracked `package.json`, renames the changelog's `## Unreleased` heading to that version, commits
+`Release <version>`, pushes `main` and waits for CI. When CI passes it pushes the tag `v<version>`,
+waits for the Release workflow to publish to npm, checks npm for the new version and creates a
+GitHub release whose notes are the changelog section. It asks before pushing anything.
+
+`bun run release minor` or `major` increments that part instead, and `bun run release 0.3.0` sets
+the version outright. `--dry-run` runs the checks and prints the plan without changing anything,
+and `--yes` skips the question.
+
+A version in `package.json` with no tag counts as unreleased. With no argument the script releases
+that version without bumping it again, so after a CI failure, fix `main` and run it again.
+
+The Release workflow publishes through npm trusted publishing, which needs a trusted publisher for
+this repository and `release.yml` set on the package's npmjs.com settings.
+
 ## Licence
 
 By contributing you agree that your contribution is licensed under the [MIT licence](./LICENSE).

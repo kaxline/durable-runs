@@ -59,6 +59,7 @@
     "dev:checks": "bun --port 5391 examples/checks/index.html",
     "test": "bun test test/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
+    "release": "bun scripts/release.ts",
     "check": "bun run typecheck && bun run test",
     "check:package": "bun run build && node --test test/dist.test.mjs test/node.test.mjs && publint && attw --pack --profile esm-only"
   },

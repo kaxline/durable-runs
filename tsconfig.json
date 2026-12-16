@@ -24,6 +24,7 @@
   "include": [
     "src",
     "test",
-    "examples"
+    "examples",
+    "scripts"
   ]
 }
