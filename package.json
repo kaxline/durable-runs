@@ -1,6 +1,6 @@
 {
   "name": "durable-runs",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "A step journal for durable runs in the browser: work that resumes on the next load, in any tab",
   "license": "MIT",
   "type": "module",
