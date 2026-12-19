@@ -97,6 +97,61 @@ values, and `undefined` or holes in arrays. Object keys whose value is `undefine
 A run holds ids, never live objects. Functions, clients and wallets come from variables the
 definition closes over, or from `ctx.need` (see [Waiting for a resource](#waiting-for-a-resource)).
 
+### A step plan
+
+A progress screen lists the steps still to come, which the journal doesn't know yet. A definition
+can declare them with `plan(input, results)`: the whole run's steps in order, done ones included,
+from the input and the results of the steps completed so far, by key. Each entry is
+`{ key, label? }`; `label` is for display.
+
+```ts
+import { defineRun } from 'durable-runs'
+
+const uploadFolder = defineRun({
+  kind: 'upload-folder',
+  version: 1,
+  async run(ctx, input: { folder: string }) {
+    const names = await ctx.step('list', { onResume: 'repeat' }, () => listFiles(input.folder))
+    for (const name of names) {
+      await ctx.step(`upload:${name}`, { onResume: 'repeat' }, () => uploadFile(name))
+    }
+  },
+  plan: (_input, results) => [
+    { key: 'list', label: 'Find the files' },
+    ...((results.get('list') as string[] | undefined) ?? []).map((name) => ({
+      key: `upload:${name}`,
+      label: `Upload ${name}`,
+    })),
+  ],
+})
+```
+
+Put `plan` after `run`: TypeScript takes the input's type from the first of the two, and `plan`
+first leaves it `unknown`.
+
+The host executing the run works the plan out when an execution starts and again as each step
+completes, and writes it on the row as `plan` in the same write, so every view in every tab has
+it and a restart keeps it. A screen shows `view.steps` in the order they started, then the
+planned keys with no step yet as pending:
+
+```ts
+import type { RunView } from 'durable-runs'
+
+function pendingSteps(view: RunView) {
+  const started = new Set(view.steps?.map((step) => step.key))
+  return (view.plan ?? []).filter((entry) => !started.has(entry.key))
+}
+```
+
+- Each step's completed write waits for the plan, so keep it fast and free of side effects.
+- A plan that throws, rejects or returns something other than a list of entries with string keys
+  emits `plan.failed` and leaves the last plan on the row. The run goes on as it would have.
+- On the first execution `results` holds the values the bodies returned. After a resume it holds
+  the journal's decoded values, so keys in `redactKeys` are absent there.
+- A step whose key the latest plan doesn't list emits `step.unplanned`, once per key per
+  execution.
+- A definition without `plan` writes no `plan` field.
+
 ## What happens on resume
 
 Every step says what to do if it is found started and unfinished, which is what a closed tab leaves
@@ -228,7 +283,8 @@ The options:
   stripped value is absent on replay, so a later step that needs it gets it from `ctx.need`.
 - `onEvent` receives `run.started`, `run.finished`, `run.parked`, `run.unknown_kind`,
   `run.newer_version`, `locks.unavailable`, `store.unavailable`, `store.write_failed`,
-  `restore.failed` and `prune.failed`. An exception thrown by it is ignored.
+  `restore.failed`, `prune.failed`, `step.unplanned` and `plan.failed` (see
+  [A step plan](#a-step-plan)). An exception thrown by it is ignored.
 - `namespace` (default `'default'`) is part of the lock and channel names; pages that share an
   origin but not their runs use different namespaces.
 - `locks`, `bus` and `now` replace Web Locks, the BroadcastChannel and the clock. Tests use

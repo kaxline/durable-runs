@@ -1525,4 +1525,29 @@ describe('plan', () => {
       }),
     })
   })
+
+  test('a step the plan doesn’t list is reported once', async () => {
+    const events: RunEvent[] = []
+    const runs = engine(
+      [
+        defineRun({
+          kind: 'surprise',
+          version: 1,
+          plan: () => [{ key: 'a' }],
+          async run(ctx) {
+            await ctx.step('a', { onResume: 'repeat' }, () => 1)
+            await ctx.step('extra', { onResume: 'repeat', retry: { attempts: 1, backoffMs: 0 } }, (step) => {
+              if (step.attempt === 1) throw new Error('again')
+            })
+          },
+        }),
+      ],
+      { onEvent: (event) => events.push(event) },
+    )
+    const { id } = await runs.start('surprise', {})
+    await runs.wait(id)
+    expect(events.filter((event) => event.type === 'step.unplanned')).toEqual([
+      { type: 'step.unplanned', runId: id, step: 'extra' },
+    ])
+  })
 })

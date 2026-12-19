@@ -98,6 +98,8 @@ type Execution = {
   input?: unknown
   /** The completed steps' results, for `plan`; built on first use. */
   results?: Map<string, unknown>
+  /** Keys already reported as `step.unplanned` in this execution. */
+  unplanned: Set<string>
   abort: AbortController
   steps: Map<string, StepRow>
   seen: Set<string>
@@ -568,6 +570,7 @@ export class Runs {
         claim,
         row: { ...found.run, claim },
         definition,
+        unplanned: new Set(),
         abort: new AbortController(),
         steps: new Map(found.steps.map((step) => [step.key, step])),
         seen: new Set(),
@@ -771,6 +774,7 @@ export class Runs {
     this.throwIfStopped(execution)
     if (execution.seen.has(key)) throw new Error(`Step ${key} ran twice in one run`)
     execution.seen.add(key)
+    this.checkPlanned(execution, key)
 
     const row = execution.steps.get(key)
     if (row?.status === 'completed' && !this.expired(execution, row, options)) {
@@ -809,6 +813,14 @@ export class Runs {
       const settled = await this.settleUnfinished<T>(execution, ctx, failed, options.onResume)
       if (settled) return settled.result
     }
+  }
+
+  private checkPlanned(execution: Execution, key: string): void {
+    const { plan } = execution.row
+    if (!execution.definition.plan || !Array.isArray(plan) || execution.unplanned.has(key)) return
+    if (plan.some((entry) => entry.key === key)) return
+    execution.unplanned.add(key)
+    this.emit({ type: 'step.unplanned', runId: execution.runId, step: key })
   }
 
   /** Once a later step has finished on this result, nothing needs it fresh. */

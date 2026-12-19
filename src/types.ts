@@ -186,7 +186,7 @@ export type RunDefinition<I = any, O = any> = {
    * The whole run's steps in order, done ones included, from the input and the results of the
    * steps completed so far. Worked out by the executing host and written on the row.
    */
-  plan?: (input: I, results: ReadonlyMap<string, unknown>) => PlanEntry[] | Promise<PlanEntry[]>
+  plan?: (input: NoInfer<I>, results: ReadonlyMap<string, unknown>) => PlanEntry[] | Promise<PlanEntry[]>
   /** Says whether a run journaled by an older version fits this one. Without it, it's interrupted. */
   migrate?: (run: RunRow, steps: StepRow[]) => boolean | Promise<boolean>
 }

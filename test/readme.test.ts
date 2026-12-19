@@ -26,6 +26,8 @@ declare function publish(session: Session, draft: { title: string; body: string 
 declare function currentSession(): Session | null
 declare function currentAccountId(): string | null
 declare function myStore(name: string): import('${'__PKG__'}').RunStore
+declare function listFiles(folder: string): Promise<string[]>
+declare function uploadFile(name: string): Promise<void>
 `
 
 type Block = { lang: string; standalone: boolean; code: string }
