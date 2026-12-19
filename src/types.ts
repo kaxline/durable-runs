@@ -75,6 +75,11 @@ export type RunRow = {
   failedStep?: string | null
   error?: ErrorRow | null
   dismissedAt?: number | null
+  /**
+   * When `stop` reached the run while a step was executing. A run resumed with it set ends `stopped`
+   * without running its function again, so a crash during the step's cleanup doesn't carry the work on.
+   */
+  stopRequestedAt?: number | null
   createdAt: number
   updatedAt: number
 }

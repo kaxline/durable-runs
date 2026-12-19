@@ -3,6 +3,23 @@
 Versions follow [semver](https://semver.org/). Before 1.0, a minor version may break the API or the
 journal format; each such change is listed here with what to do about it.
 
+## Unreleased
+
+### Fixed
+
+- A crash while a stopped step was cleaning up after the abort left the run `running`, so the next
+  host carried the work on. `stop()` now writes `stopRequestedAt` on the run before it aborts, and
+  a run resumed with it set ends `stopped` without running its function again. A stop sent to
+  another tab is written by that tab. `stop()` now resolves after that write.
+- A `report()` made before a snapshot refresh had read the run reached subscribers with no view to
+  show it on, and was lost if its step ended before the next refresh. A refresh whose read predated
+  the run also dropped the run's view until the refresh after it. The snapshot now carries every
+  run executing here from its first step.
+
+### Added
+
+- `RunRow.stopRequestedAt`. Stores keep it with the rest of the row; no migration.
+
 ## 0.0.2
 
 ### Added

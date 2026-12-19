@@ -592,6 +592,67 @@ describe('Stop', () => {
     expect((await runs.get(id))?.run.status).toBe('stopped')
   })
 
+  test('a crash during the stopped step’s cleanup ends the run stopped on the next host', async () => {
+    const store = memoryStore()
+    const table = createLockTable()
+    let bodies = 0
+    let later = false
+    const definition = once('cleans-up', async (ctx) => {
+      await ctx.step('work', { onResume: 'repeat' }, async (step) => {
+        bodies += 1
+        // The cleanup after the abort never finishes: the process dies during it.
+        await new Promise(() => {})
+        return step.attempt
+      })
+      await ctx.step('later', { onResume: 'repeat' }, () => {
+        later = true
+      })
+    })
+    const first = engine([definition], { store, locks: table.locksFor('first') })
+    const { id } = await first.start('cleans-up', {})
+    while ((await store.get(id))?.run.currentStep?.key !== 'work') await Bun.sleep(1)
+    await first.stop(id)
+    expect((await store.get(id))?.run.stopRequestedAt).toBeNumber()
+    first.close()
+    table.kill('first')
+
+    const events: RunEvent[] = []
+    const second = engine([definition], { store, locks: table.locksFor('second'), onEvent: (e) => events.push(e) })
+    await second.settled()
+    const found = await store.get(id)
+    expect(found?.run.status).toBe('stopped')
+    expect(found?.run.currentStep).toBeNull()
+    expect(found?.steps.map((step) => [step.key, step.status])).toEqual([['work', 'started']])
+    expect(bodies).toBe(1)
+    expect(later).toBe(false)
+    expect(events).toContainEqual({ type: 'run.finished', runId: id, status: 'stopped' })
+    second.close()
+  })
+
+  test('a stop sent over the bus is recorded by the holder before it aborts', async () => {
+    const store = memoryStore()
+    const table = createLockTable()
+    const hub = busHub()
+    let aborted = false
+    const definition = once('cleans-up', async (ctx) => {
+      await ctx.step('work', { onResume: 'repeat' }, async (step) => {
+        step.signal.addEventListener('abort', () => {
+          aborted = true
+        })
+        await new Promise(() => {})
+      })
+    })
+    const owner = engine([definition], { store, locks: table.locksFor('owner'), bus: hub.bus() })
+    const other = engine([definition], { store, locks: table.locksFor('other'), bus: hub.bus() })
+    const { id } = await owner.start('cleans-up', {})
+    while ((await store.get(id))?.run.currentStep?.key !== 'work') await Bun.sleep(1)
+    await other.stop(id)
+    while (!aborted) await Bun.sleep(1)
+    expect((await store.get(id))?.run.stopRequestedAt).toBeNumber()
+    owner.close()
+    other.close()
+  })
+
   test('reaches a run held by another tab through the bus', async () => {
     const release = deferred()
     const store = memoryStore()
@@ -1135,6 +1196,83 @@ describe('scope.report', () => {
     release.resolve()
     await runs.settled()
     expect(runs.snapshot().find((run) => run.id === id)?.progress).toBeUndefined()
+  })
+
+  test('a report made before a refresh lists the run reaches subscribers on its view', async () => {
+    const seen: unknown[] = []
+    const base = memoryStore()
+    // Snapshot reads land after the quick step has reported and returned.
+    const store: RunStore = {
+      ...base,
+      list: async (filter) => {
+        const rows = await base.list(filter)
+        if (!filter.live) await Bun.sleep(20)
+        return rows
+      },
+    }
+    const runs = engine(
+      [
+        once('early', async (ctx) => {
+          await ctx.step('quick', { onResume: 'repeat' }, (step) => {
+            step.report('first')
+          })
+        }),
+      ],
+      { store },
+    )
+    runs.subscribe(() => {
+      for (const view of runs.snapshot()) if (view.progress !== undefined) seen.push(view.progress)
+    })
+    const { id } = await runs.start('early', {})
+    await runs.wait(id)
+    await runs.settled()
+    expect(seen).toContain('first')
+  })
+
+  test('a refresh whose read missed a run executing here keeps it in the snapshot', async () => {
+    const release = deferred()
+    const reported = deferred()
+    const listed = deferred()
+    const hold = deferred()
+    const base = memoryStore()
+    let delayNext = false
+    const store: RunStore = {
+      ...base,
+      list: async (filter) => {
+        const rows = await base.list(filter)
+        if (filter.live || !delayNext) return rows
+        delayNext = false
+        listed.resolve()
+        await hold.promise
+        return rows
+      },
+    }
+    const runs = engine(
+      [
+        once('slow', async (ctx) => {
+          await ctx.step('work', { onResume: 'repeat' }, async (step) => {
+            step.report('going')
+            reported.resolve()
+            await release.promise
+          })
+        }),
+      ],
+      { store },
+    )
+    await runs.settled()
+    // A snapshot read made before the run exists, which lands after its report.
+    delayNext = true
+    void runs.sweep()
+    await listed.promise
+    const { id } = await runs.start('slow', {})
+    await reported.promise
+    const view = () => runs.snapshot().find((run) => run.id === id)
+    expect(view()?.progress).toBe('going')
+    hold.resolve()
+    await Bun.sleep(1)
+    expect(view()?.progress).toBe('going')
+    release.resolve()
+    await runs.settled()
   })
 
   test('a report leaves the other runs’ views as they were', async () => {

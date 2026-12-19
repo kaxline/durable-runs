@@ -248,10 +248,14 @@ The methods:
   store's `get` throws.
 - `retry(runId)` is Try again: it re-enters a `failed` run at the step that failed, through its
   `onResume`, or asks a `waiting` run's `reconcile` again.
-- `stop(runId)` aborts the step's `signal` and resolves once the stop is sent, not once the run has
-  stopped. The executing tab waits for the body to return before writing `stopped`, so `stopped` is
-  never written while an effect is still in flight; `wait(runId)` resolves when it has been. If
-  another tab is executing the run, the stop is sent to that tab.
+- `stop(runId)` writes `stopRequestedAt` on the run, then aborts the step's `signal`. It resolves
+  once the request is written, not once the run has stopped. The executing tab waits for the body
+  to return before writing `stopped`, so `stopped` is never written while an effect is still in
+  flight; `wait(runId)` resolves when it has been. If the process dies before that, for instance
+  during the step's cleanup after the abort, the next host ends the run `stopped` without running
+  its function again; the step it was in stays `started` in the journal. If another tab is
+  executing the run, the stop is sent to that tab, which writes the request. A run nobody is
+  executing ends `stopped` at once.
 - `abandon(runId)` gives up on a `waiting` or `failed` run; it ends `interrupted`.
 - `dismiss(runId)` marks a finished run as seen (`dismissedAt`), for hiding it from a list.
 - `nudge(resource)` resumes the runs waiting for that resource.
@@ -268,6 +272,8 @@ run executing in this tab they come from memory; for one executing elsewhere, ea
 them with one `get`. An ended run's view has no `steps`, so `get(runId)` is the way to read them.
 `progress` holds the last `report` of the step in flight, on the host executing it. A report
 changes only that run's view object and tells subscribers without reading or writing the store.
+A run executing here is in `snapshot()` from its first step, even before a refresh has read it
+from the store, so a report made that early is on its view.
 
 Finished runs are pruned on the sweep, at most once an hour: `completed` and `stopped` runs a day
 after they ended, `failed` and `interrupted` runs after a week. `waiting` runs are never pruned.

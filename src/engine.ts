@@ -90,6 +90,8 @@ type HaltReason =
 type Execution = {
   runId: string
   claim: number
+  /** The run as this execution last wrote it, for a view before a refresh lists the run. */
+  row: RunRow
   abort: AbortController
   steps: Map<string, StepRow>
   seen: Set<string>
@@ -195,7 +197,7 @@ export class Runs {
         .then((rows) => this.toViews(rows))
         .then((views) => {
           // Steps and progress of this host's runs may have moved during the read.
-          this.views = this.withExecutions(views)
+          this.views = this.withMissingExecutions(this.withExecutions(views))
         })
         .catch((error) => this.emit({ type: 'restore.failed', error }))
         // Even after a failed read: `wait` reads the run itself, and the snapshot is unchanged.
@@ -352,13 +354,32 @@ export class Runs {
     if (status === 'failed' || status === 'waiting') this.launch(runId, { force: true })
   }
 
+  /**
+   * Stops a run. One executing here or in another tab gets `stopRequestedAt` written before its
+   * signal aborts, and ends `stopped` when its step returns, or on the next host if the process dies
+   * first. Resolves once the request is written here, or posted to the tab that holds the run.
+   */
   async stop(runId: string): Promise<void> {
     const here = this.executions.get(runId)
-    if (here) {
-      here.abort.abort()
-      return
-    }
+    if (here) return this.stopExecution(here)
     if (!(await this.endIdleRun(runId, 'stopped'))) this.bus?.post({ type: 'stop', runId })
+  }
+
+  /** Records the stop, then aborts. A write that fails still aborts: the step stops either way. */
+  private async stopExecution(execution: Execution): Promise<void> {
+    if (execution.abort.signal.aborted) return
+    if (!execution.halt) {
+      const run = this.patch({ stopRequestedAt: this.now() })
+      try {
+        if (await this.store.write(execution.runId, execution.claim, { run })) {
+          execution.row = { ...execution.row, ...run }
+          this.changed()
+        }
+      } catch (error) {
+        this.emit({ type: 'store.write_failed', runId: execution.runId, error })
+      }
+    }
+    execution.abort.abort()
   }
 
   /** The author gives up on a run that's waiting or failed. */
@@ -490,7 +511,8 @@ export class Runs {
 
   private onBus(message: RunBusMessage): void {
     if (message.type === 'stop') {
-      this.executions.get(message.runId)?.abort.abort()
+      const execution = this.executions.get(message.runId)
+      if (execution) void this.stopExecution(execution)
       return
     }
     this.refresh()
@@ -538,6 +560,7 @@ export class Runs {
       const execution: Execution = {
         runId,
         claim,
+        row: { ...found.run, claim },
         abort: new AbortController(),
         steps: new Map(found.steps.map((step) => [step.key, step])),
         seen: new Set(),
@@ -567,6 +590,10 @@ export class Runs {
   private async drive(execution: Execution, definition: RunDefinition, stored: RunRow): Promise<void> {
     const { runId } = execution
     try {
+      if (stored.stopRequestedAt != null) {
+        execution.halt = { kind: 'stopped' }
+        throw new Halt()
+      }
       if (stored.version < definition.version) {
         const steps = [...execution.steps.values()]
         if (!(await definition.migrate?.(stored, steps))) await this.interrupt(execution)
@@ -640,6 +667,7 @@ export class Runs {
         }
         // Before `changed`, so the refresh it starts sees the step.
         if (change.step) execution.steps.set(change.step.key, change.step)
+        if (change.run) execution.row = { ...execution.row, ...change.run }
         this.changed()
         return
       } catch (error) {
@@ -956,13 +984,38 @@ export class Runs {
     })
   }
 
+  /** Adds the runs executing here that a read made before they existed left out. */
+  private withMissingExecutions(views: RunView[]): RunView[] {
+    const listed = new Set(views.map((view) => view.id))
+    const scope = this.scope()
+    const missing = [...this.executions.values()].filter(
+      (execution) => !listed.has(execution.runId) && execution.row.scope === scope && isLive(execution.row.status),
+    )
+    if (missing.length === 0) return views
+    return [...views, ...missing.map((execution) => this.executionView(execution))].sort(
+      (a, b) => b.createdAt - a.createdAt,
+    )
+  }
+
+  private executionView(execution: Execution): RunView {
+    return {
+      ...execution.row,
+      heldBy: 'here',
+      steps: summaries(execution.steps.values()),
+      ...(execution.progress ? { progress: execution.progress.detail } : {}),
+    }
+  }
+
   /** Replaces one view, so the others keep their identity, and tells subscribers. */
   private showProgress(execution: Execution): void {
+    if (!execution.progress) return this.notify()
     const index = this.views.findIndex((view) => view.id === execution.runId)
-    if (index >= 0 && execution.progress) {
+    if (index >= 0) {
       const views = [...this.views]
       views[index] = { ...views[index]!, progress: execution.progress.detail }
       this.views = views
+    } else {
+      this.views = this.withMissingExecutions(this.views)
     }
     this.notify()
   }
