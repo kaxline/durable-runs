@@ -8,6 +8,7 @@ export type {
   Held,
   HeldBy,
   OnResume,
+  PlanEntry,
   ReconcileAnswer,
   RunBus,
   RunBusMessage,

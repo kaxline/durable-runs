@@ -80,6 +80,8 @@ export type RunRow = {
    * without running its function again, so a crash during the step's cleanup doesn't carry the work on.
    */
   stopRequestedAt?: number | null
+  /** The definition's latest plan, in order. Absent when the definition has none. */
+  plan?: PlanEntry[] | null
   createdAt: number
   updatedAt: number
 }
@@ -173,10 +175,18 @@ export type RunContext = {
   need: <T = unknown>(resource: string) => Promise<T>
 }
 
+/** One step of a definition's plan. `label` is for display; the engine never reads it. */
+export type PlanEntry = { key: string; label?: string }
+
 export type RunDefinition<I = any, O = any> = {
   kind: string
   version: number
   run: (ctx: RunContext, input: I) => Promise<O>
+  /**
+   * The whole run's steps in order, done ones included, from the input and the results of the
+   * steps completed so far. Worked out by the executing host and written on the row.
+   */
+  plan?: (input: I, results: ReadonlyMap<string, unknown>) => PlanEntry[] | Promise<PlanEntry[]>
   /** Says whether a run journaled by an older version fits this one. Without it, it's interrupted. */
   migrate?: (run: RunRow, steps: StepRow[]) => boolean | Promise<boolean>
 }
@@ -213,6 +223,8 @@ export type RunEvent = {
     | 'store.write_failed'
     | 'restore.failed'
     | 'prune.failed'
+    | 'step.unplanned'
+    | 'plan.failed'
   runId?: string
   step?: string
   status?: RunStatus

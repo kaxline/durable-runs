@@ -1350,3 +1350,71 @@ describe('scope.report', () => {
     expect(view()?.progress).toBeUndefined()
   })
 })
+
+describe('plan', () => {
+  const three = (body?: (key: string) => unknown) =>
+    defineRun({
+      kind: 'planned',
+      version: 1,
+      plan: () => [{ key: 'a', label: 'First' }, { key: 'b' }, { key: 'c' }],
+      async run(ctx) {
+        for (const key of ['a', 'b', 'c']) await ctx.step(key, { onResume: 'repeat' }, () => body?.(key))
+      },
+    })
+
+  test('a view of a run that has done one of three planned steps lists all three', async () => {
+    const release = deferred()
+    const runs = engine([three((key) => (key === 'b' ? release.promise : undefined))])
+    const { id } = await runs.start('planned', {})
+    while ((await runs.get(id))?.run.currentStep?.key !== 'b') await Bun.sleep(1)
+    const expected = [{ key: 'a', label: 'First' }, { key: 'b' }, { key: 'c' }]
+    expect((await runs.get(id))?.run.plan).toEqual(expected)
+    while (runs.snapshot().find((run) => run.id === id)?.plan === undefined) await Bun.sleep(1)
+    expect(runs.snapshot().find((run) => run.id === id)?.plan).toEqual(expected)
+    release.resolve()
+    await runs.settled()
+  })
+
+  test('a definition without a plan writes no plan field', async () => {
+    const runs = engine([once('plain', async (ctx) => ctx.step('a', { onResume: 'repeat' }, () => 1))])
+    const { id } = await runs.start('plain', {})
+    await runs.wait(id)
+    expect('plan' in (await runs.get(id))!.run).toBe(false)
+  })
+
+  test('a plan that throws, rejects or returns junk is reported and the run completes', async () => {
+    const plans = [
+      () => {
+        throw new Error('no')
+      },
+      async () => {
+        throw new Error('no')
+      },
+      () => [{ label: 'no key' }] as never,
+      () => 'nope' as never,
+    ]
+    for (const plan of plans) {
+      const events: RunEvent[] = []
+      const runs = engine(
+        [defineRun({ kind: 'bad', version: 1, plan, run: async (ctx) => ctx.step('a', { onResume: 'repeat' }, () => 1) })],
+        { onEvent: (event) => events.push(event) },
+      )
+      const { id } = await runs.start('bad', {})
+      await runs.wait(id)
+      expect((await runs.get(id))?.run.status).toBe('completed')
+      expect('plan' in (await runs.get(id))!.run).toBe(false)
+      expect(events.some((event) => event.type === 'plan.failed' && event.runId === id)).toBe(true)
+    }
+  })
+
+  test('the row keeps only key and label, copied', async () => {
+    const entries = [{ key: 'a', label: 'A', extra: 1 }]
+    const runs = engine([
+      defineRun({ kind: 'copy', version: 1, plan: () => entries, run: async (ctx) => ctx.step('a', { onResume: 'repeat' }, () => 1) }),
+    ])
+    const { id } = await runs.start('copy', {})
+    await runs.wait(id)
+    entries[0]!.label = 'changed'
+    expect((await runs.get(id))?.run.plan).toEqual([{ key: 'a', label: 'A' }])
+  })
+})

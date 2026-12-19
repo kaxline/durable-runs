@@ -6,6 +6,7 @@ import type {
   ErrorRow,
   Held,
   OnResume,
+  PlanEntry,
   RunBus,
   RunBusMessage,
   RunChange,
@@ -92,6 +93,11 @@ type Execution = {
   claim: number
   /** The run as this execution last wrote it, for a view before a refresh lists the run. */
   row: RunRow
+  definition: RunDefinition
+  /** Decoded once per execution, before the `running` write. */
+  input?: unknown
+  /** The completed steps' results, for `plan`; built on first use. */
+  results?: Map<string, unknown>
   abort: AbortController
   steps: Map<string, StepRow>
   seen: Set<string>
@@ -561,6 +567,7 @@ export class Runs {
         runId,
         claim,
         row: { ...found.run, claim },
+        definition,
         abort: new AbortController(),
         steps: new Map(found.steps.map((step) => [step.key, step])),
         seen: new Set(),
@@ -598,6 +605,8 @@ export class Runs {
         const steps = [...execution.steps.values()]
         if (!(await definition.migrate?.(stored, steps))) await this.interrupt(execution)
       }
+      const input = await this.decode(runId, stored.input)
+      execution.input = input
       await this.commit(execution, {
         run: this.patch({
           status: 'running',
@@ -605,11 +614,11 @@ export class Runs {
           waitingFor: null,
           failedStep: null,
           error: null,
+          ...(await this.planPatch(execution)),
         }),
       })
       this.emit({ type: 'run.started', runId })
 
-      const input = await this.decode(runId, stored.input)
       const output = await definition.run(this.contextFor(execution), input)
       if (execution.halt) throw new Halt()
       this.throwIfStopped(execution)
@@ -649,6 +658,37 @@ export class Runs {
       if (execution.halt?.kind === 'store') {
         this.emit({ type: 'store.write_failed', runId, error: execution.halt.error })
       }
+    }
+  }
+
+  /**
+   * `{ plan }` when the definition's plan differs from the row's, else nothing. A plan that throws,
+   * rejects or isn't a list of entries is reported and changes nothing.
+   */
+  private async planPatch(execution: Execution): Promise<Partial<RunRow>> {
+    const { plan } = execution.definition
+    if (!plan) return {}
+    try {
+      if (!execution.results) {
+        const results = new Map<string, unknown>()
+        for (const step of execution.steps.values()) {
+          if (step.status === 'completed') results.set(step.key, await this.decode(execution.runId, step.result))
+        }
+        execution.results = results
+      }
+      const entries = await plan(execution.input, execution.results)
+      if (!Array.isArray(entries)) throw new Error('A plan must be a list of entries')
+      const next = entries.map((entry): PlanEntry => {
+        const { key, label } = (entry ?? {}) as Partial<PlanEntry>
+        if (typeof key !== 'string') throw new Error('A plan entry needs a string key')
+        if (label !== undefined && typeof label !== 'string') throw new Error('A plan entry’s label must be a string')
+        return label === undefined ? { key } : { key, label }
+      })
+      if (JSON.stringify(next) === JSON.stringify(execution.row.plan ?? null)) return {}
+      return { plan: next }
+    } catch (error) {
+      this.emit({ type: 'plan.failed', runId: execution.runId, error })
+      return {}
     }
   }
 
