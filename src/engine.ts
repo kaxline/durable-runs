@@ -665,7 +665,7 @@ export class Runs {
    * `{ plan }` when the definition's plan differs from the row's, else nothing. A plan that throws,
    * rejects or isn't a list of entries is reported and changes nothing.
    */
-  private async planPatch(execution: Execution): Promise<Partial<RunRow>> {
+  private async planPatch(execution: Execution, completed?: [string, unknown]): Promise<Partial<RunRow>> {
     const { plan } = execution.definition
     if (!plan) return {}
     try {
@@ -676,6 +676,8 @@ export class Runs {
         }
         execution.results = results
       }
+      // The step completing now isn't in `execution.steps` until its write lands.
+      if (completed) execution.results.set(completed[0], completed[1])
       const entries = await plan(execution.input, execution.results)
       if (!Array.isArray(entries)) throw new Error('A plan must be a list of entries')
       const next = entries.map((entry): PlanEntry => {
@@ -854,7 +856,8 @@ export class Runs {
       startedAt: row.startedAt,
       finishedAt: this.now(),
     }
-    await this.commit(execution, { step: finished, run: this.patch({ currentStep: null }) }, this.retryMs.completed)
+    const plan = await this.planPatch(execution, [row.key, answer.result])
+    await this.commit(execution, { step: finished, run: this.patch({ currentStep: null, ...plan }) }, this.retryMs.completed)
     return { result: answer.result }
   }
 
@@ -936,7 +939,8 @@ export class Runs {
       ...(encoded !== undefined ? { result: encoded } : {}),
       finishedAt: this.now(),
     }
-    await this.commit(execution, { step: finished, run: this.patch({ currentStep: null }) }, this.retryMs.completed)
+    const plan = await this.planPatch(execution, [key, result])
+    await this.commit(execution, { step: finished, run: this.patch({ currentStep: null, ...plan }) }, this.retryMs.completed)
     return { result }
   }
 

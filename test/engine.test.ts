@@ -3,7 +3,7 @@ import { createRuns, defineRun, type CreateRunsOptions } from '../src/engine'
 import { createLockTable } from '../src/locks'
 import { memoryStore } from '../src/stores/memory'
 import { crashMatrix, EffectLedger } from '../src/testing'
-import type { RunBus, RunBusMessage, RunDefinition, RunEvent, RunStore } from '../src/types'
+import type { OnResume, RunBus, RunBusMessage, RunChange, RunDefinition, RunEvent, RunStore } from '../src/types'
 import { WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from '../src/types'
 import { threeStepRun } from './fixtures'
 
@@ -1416,5 +1416,113 @@ describe('plan', () => {
     await runs.wait(id)
     entries[0]!.label = 'changed'
     expect((await runs.get(id))?.run.plan).toEqual([{ key: 'a', label: 'A' }])
+  })
+
+  const uploads = (options: {
+    hang?: () => boolean
+    label?: boolean
+    listResume?: OnResume<string[]>
+    listBody?: () => Promise<string[]> | string[]
+  }) =>
+    defineRun({
+      kind: 'branches',
+      version: 1,
+      plan: (_input, results) => [
+        { key: 'list' },
+        ...((results.get('list') as string[] | undefined) ?? []).map((name) =>
+          options.label ? { key: `upload:${name}`, label: `Upload ${name}` } : { key: `upload:${name}` },
+        ),
+      ],
+      async run(ctx) {
+        const names = await ctx.step('list', { onResume: options.listResume ?? 'repeat' }, options.listBody ?? (() => ['x', 'y']))
+        for (const name of names) {
+          await ctx.step(`upload:${name}`, { onResume: 'repeat' }, async () => {
+            if (options.hang?.()) await new Promise(() => {})
+            return name
+          })
+        }
+      },
+    })
+
+  test('a plan that depends on a result changes in the step’s completed write', async () => {
+    const planned = counted(memoryStore())
+    const flat = counted(memoryStore())
+    const runs = engine([uploads({})], { store: planned.store })
+    const plain = engine(
+      [
+        once('flat', async (ctx) => {
+          const names = await ctx.step('list', { onResume: 'repeat' }, () => ['x', 'y'])
+          for (const name of names) await ctx.step(`upload:${name}`, { onResume: 'repeat' }, () => name)
+        }),
+      ],
+      { store: flat.store },
+    )
+    const { id } = await runs.start('branches', {})
+    await runs.wait(id)
+    const other = await plain.start('flat', {})
+    await plain.wait(other.id)
+    expect((await runs.get(id))?.run.plan).toEqual([{ key: 'list' }, { key: 'upload:x' }, { key: 'upload:y' }])
+    // The plan rode on writes the run makes anyway.
+    expect(planned.calls.write).toBe(flat.calls.write)
+  })
+
+  test('a resumed run works out its plan from the results journaled before the crash', async () => {
+    const store = memoryStore()
+    const table = createLockTable()
+    let hang = true
+    const first = engine([uploads({ hang: () => hang })], { store, locks: table.locksFor('first') })
+    const { id } = await first.start('branches', {})
+    while ((await store.get(id))?.run.currentStep?.key !== 'upload:x') await Bun.sleep(1)
+    first.close()
+    table.kill('first')
+    hang = false
+
+    const written: RunChange[] = []
+    const logged: RunStore = {
+      ...store,
+      write: (runId, claim, change) => {
+        written.push(change)
+        return store.write(runId, claim, change)
+      },
+    }
+    // A newer bundle with labels: its plan can only come from the journaled `list` result.
+    const second = engine([uploads({ label: true })], { store: logged, locks: table.locksFor('second') })
+    await second.settled()
+    const expected = [{ key: 'list' }, { key: 'upload:x', label: 'Upload x' }, { key: 'upload:y', label: 'Upload y' }]
+    const running = written.find((change) => change.run?.status === 'running')
+    expect(running?.run?.plan).toEqual(expected)
+    expect((await store.get(id))?.run.status).toBe('completed')
+    expect((await store.get(id))?.run.plan).toEqual(expected)
+    second.close()
+  })
+
+  test('a step completed by reconcile on resume updates the plan', async () => {
+    const store = memoryStore()
+    const table = createLockTable()
+    const listResume: OnResume<string[]> = { reconcile: async () => ({ happened: true, result: ['z'] }) }
+    const first = engine([uploads({ listResume, listBody: () => new Promise(() => {}) })], {
+      store,
+      locks: table.locksFor('first'),
+    })
+    const { id } = await first.start('branches', {})
+    while ((await store.get(id))?.run.currentStep?.key !== 'list') await Bun.sleep(1)
+    first.close()
+    table.kill('first')
+
+    const second = engine([uploads({ listResume })], { store, locks: table.locksFor('second') })
+    await second.settled()
+    expect((await store.get(id))?.run.status).toBe('completed')
+    expect((await store.get(id))?.run.plan).toEqual([{ key: 'list' }, { key: 'upload:z' }])
+    second.close()
+  })
+
+  test('the crash matrix passes over a definition with a plan', async () => {
+    await crashMatrix({
+      ...threeStepRun,
+      definition: (ledger) => ({
+        ...threeStepRun.definition(ledger),
+        plan: () => [{ key: 'read' }, { key: 'send' }, { key: 'record' }],
+      }),
+    })
   })
 })
