@@ -12,7 +12,8 @@ journal format; each such change is listed here with what to do about it.
   (`PlanEntry[]`). Views carry it, so a progress screen can list the steps still to come. No store
   migration: stores keep the row as JSON.
 - Events `step.unplanned`, when a run starts a step its plan doesn't list, and `plan.failed`, when
-  the plan function throws or returns something other than a list of entries.
+  the plan function throws, returns something other than a list of entries, or takes longer than
+  `planTimeoutMs` (a new `createRuns` option, default 1000).
 - The `PlanEntry` type.
 
 ## 0.0.3

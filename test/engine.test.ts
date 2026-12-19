@@ -1550,4 +1550,39 @@ describe('plan', () => {
       { type: 'step.unplanned', runId: id, step: 'extra' },
     ])
   })
+
+  test('a plan that never settles times out as plan.failed and the run completes', async () => {
+    const events: RunEvent[] = []
+    const runs = engine(
+      [
+        defineRun({
+          kind: 'hangs',
+          version: 1,
+          run: async (ctx) => ctx.step('a', { onResume: 'repeat' }, () => 1),
+          plan: () => new Promise<never>(() => {}),
+        }),
+      ],
+      { onEvent: (event) => events.push(event), planTimeoutMs: 10 },
+    )
+    const { id } = await runs.start('hangs', {})
+    await runs.wait(id)
+    expect((await runs.get(id))?.run.status).toBe('completed')
+    expect(events.filter((event) => event.type === 'plan.failed').length).toBe(2)
+  })
+
+  test('an input that fails to decode, with no plan, still starts the run before it fails', async () => {
+    const events: RunEvent[] = []
+    const base = memoryStore()
+    const store: RunStore = {
+      ...base,
+      getBlob: async () => {
+        throw new Error('gone')
+      },
+    }
+    const runs = engine([once('blob', async () => 1)], { store, onEvent: (event) => events.push(event) })
+    const { id } = await runs.start('blob', { file: new Blob(['x']) })
+    await runs.wait(id)
+    expect((await runs.get(id))?.run.status).toBe('failed')
+    expect(events).toContainEqual({ type: 'run.started', runId: id })
+  })
 })

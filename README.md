@@ -143,9 +143,12 @@ function pendingSteps(view: RunView) {
 }
 ```
 
-- Each step's completed write waits for the plan, so keep it fast and free of side effects.
-- A plan that throws, rejects or returns something other than a list of entries with string keys
-  emits `plan.failed` and leaves the last plan on the row. The run goes on as it would have.
+- Each step's completed write waits for the plan, so keep it fast and free of side effects, and
+  treat `results` as read-only: on the first execution they are the values later steps get.
+- A plan that throws, rejects, returns something other than a list of entries with string keys,
+  takes longer than `planTimeoutMs` (a `createRuns` option, default 1000) or is still running when
+  the run is stopped emits `plan.failed` and leaves the last plan on the row. The run goes on as it
+  would have.
 - On the first execution `results` holds the values the bodies returned. After a resume it holds
   the journal's decoded values, so keys in `redactKeys` are absent there.
 - A step whose key the latest plan doesn't list emits `step.unplanned`, once per key per

@@ -34,6 +34,7 @@ const PRUNE_EVERY_MS = 60 * 60 * 1000
 /** Losing a `completed` write means the body runs again, so that one retries for longer. */
 const WRITE_RETRY_MS = [50]
 const COMPLETED_WRITE_RETRY_MS = [50, 250, 1000, 4000]
+const PLAN_TIMEOUT_MS = 1000
 
 export type CreateRunsOptions = {
   store: RunStore
@@ -54,6 +55,8 @@ export type CreateRunsOptions = {
   bus?: RunBus | null
   now?: () => number
   writeRetryMs?: { default: number[]; completed: number[] }
+  /** How long a definition's `plan` may take before it counts as `plan.failed`. Default 1000. */
+  planTimeoutMs?: number
 }
 
 export function defineRun<I, O>(definition: RunDefinition<I, O>): RunDefinition<I, O> {
@@ -94,8 +97,8 @@ type Execution = {
   /** The run as this execution last wrote it, for a view before a refresh lists the run. */
   row: RunRow
   definition: RunDefinition
-  /** Decoded once per execution, before the `running` write. */
-  input?: unknown
+  /** The input, decoded once per execution, boxed so an `undefined` input still counts. */
+  input?: { value: unknown }
   /** The completed steps' results, for `plan`; built on first use. */
   results?: Map<string, unknown>
   /** Keys already reported as `step.unplanned` in this execution. */
@@ -186,6 +189,7 @@ export class Runs {
   private bus: RunBus | null
   private now: () => number
   private retryMs: { default: number[]; completed: number[] }
+  private planTimeoutMs: number
 
   private executions = new Map<string, Execution>()
   private starting = new Map<string, Promise<void>>()
@@ -244,6 +248,7 @@ export class Runs {
     this.namespace = options.namespace ?? 'default'
     this.now = options.now ?? Date.now
     this.retryMs = options.writeRetryMs ?? { default: WRITE_RETRY_MS, completed: COMPLETED_WRITE_RETRY_MS }
+    this.planTimeoutMs = options.planTimeoutMs ?? PLAN_TIMEOUT_MS
 
     const manager = typeof navigator !== 'undefined' ? navigator.locks : undefined
     this.locks =
@@ -608,8 +613,6 @@ export class Runs {
         const steps = [...execution.steps.values()]
         if (!(await definition.migrate?.(stored, steps))) await this.interrupt(execution)
       }
-      const input = await this.decode(runId, stored.input)
-      execution.input = input
       await this.commit(execution, {
         run: this.patch({
           status: 'running',
@@ -622,6 +625,7 @@ export class Runs {
       })
       this.emit({ type: 'run.started', runId })
 
+      const input = execution.input ? execution.input.value : await this.decode(runId, stored.input)
       const output = await definition.run(this.contextFor(execution), input)
       if (execution.halt) throw new Halt()
       this.throwIfStopped(execution)
@@ -681,7 +685,8 @@ export class Runs {
       }
       // The step completing now isn't in `execution.steps` until its write lands.
       if (completed) execution.results.set(completed[0], completed[1])
-      const entries = await plan(execution.input, execution.results)
+      execution.input ??= { value: await this.decode(execution.runId, execution.row.input) }
+      const entries = await this.bounded(execution, plan(execution.input.value, execution.results))
       if (!Array.isArray(entries)) throw new Error('A plan must be a list of entries')
       const next = entries.map((entry): PlanEntry => {
         const { key, label } = (entry ?? {}) as Partial<PlanEntry>
@@ -695,6 +700,23 @@ export class Runs {
       this.emit({ type: 'plan.failed', runId: execution.runId, error })
       return {}
     }
+  }
+
+  /** `work`, or a rejection once `planTimeoutMs` passes or the run is stopped. */
+  private bounded<T>(execution: Execution, work: T | Promise<T>): Promise<T> {
+    const { signal } = execution.abort
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let onAbort: (() => void) | undefined
+    const cut = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error(`The plan took longer than ${this.planTimeoutMs}ms`)), this.planTimeoutMs)
+      onAbort = () => reject(new Error('The run was stopped while its plan was worked out'))
+      if (signal.aborted) onAbort()
+      else signal.addEventListener('abort', onAbort)
+    })
+    return Promise.race([Promise.resolve(work), cut]).finally(() => {
+      clearTimeout(timer)
+      signal.removeEventListener('abort', onAbort!)
+    })
   }
 
   private patch(run: Partial<RunRow>): Partial<RunRow> {
