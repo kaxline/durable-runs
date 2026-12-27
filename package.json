@@ -57,6 +57,7 @@
   "scripts": {
     "build": "tsup",
     "dev:checks": "bun --port 5391 examples/checks/index.html",
+    "check:sleep": "bun run build && node examples/checks/node-sleep.mjs",
     "test": "bun test test/*.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "release": "bun scripts/release.ts",

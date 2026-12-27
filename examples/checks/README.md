@@ -57,3 +57,18 @@ doesn't match the expected outcome.
 7. **A `File` input after a resume.** Start a run with **Start** and a file of your own, and close
    the tab during `wait`. Reopen. Expected: the output shows the file's name and size and
    `sameBytes: true`.
+
+## A Node host
+
+`node-sleep.mjs` runs a 30-second step over a SQLite file in a temporary folder, in one Node
+process. It needs a Node with `node:sqlite`. From the repository root:
+
+```sh
+bun run check:sleep
+```
+
+Put the machine to sleep when it says so, and wake it after 30 seconds or more. The script notices
+the gap, calls `runs.sweep()` as a host does on wake, and waits for the run to end. Expected:
+`PASS`, with `wait` and `record` both at attempt 1 and one effect. It prints `NOT CHECKED` when the
+machine didn't sleep during the run. Record the version line it prints in the table under
+[Node and other process hosts](../../README.md#node-and-other-process-hosts).

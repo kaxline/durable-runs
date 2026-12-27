@@ -431,6 +431,13 @@ There is no `visibilitychange` in Node, so sweeps run when the host starts and w
 a change. A host that wants more calls `runs.sweep()`, for example on Electron's `powerMonitor`
 `resume` event.
 
+CI kills a Node process mid-step and checks that the run resumes on relaunch. Sleeping the machine
+is checked by hand with [`examples/checks/node-sleep.mjs`](examples/checks/README.md#a-node-host):
+
+| check | pass when | Node |
+| --- | --- | --- |
+| Sleep the machine during a step, wake, then `sweep()` | the step carries on as attempt 1, the run completes, and the step after it runs once | not yet checked |
+
 ## Versions
 
 A run stores its definition's `version`. Bump it when step keys or what they mean change.
