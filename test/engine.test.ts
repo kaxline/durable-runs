@@ -5,7 +5,7 @@ import { memoryStore } from '../src/stores/memory'
 import { crashMatrix, EffectLedger } from '../src/testing'
 import type { OnResume, RunBus, RunBusMessage, RunChange, RunDefinition, RunEvent, RunStore } from '../src/types'
 import { WAITING_FOR_ANSWER, WAITING_FOR_LOCKS } from '../src/types'
-import { threeStepRun } from './fixtures'
+import { inStep, threeStepRun, until } from './fixtures'
 
 const noRetry = { default: [], completed: [] }
 
@@ -160,7 +160,7 @@ describe('a run', () => {
     const common = { store, bus: null, writeRetryMs: noRetry, now: () => time }
     const first = engine([definition], { ...common, locks: table.locksFor('first') })
     const { id } = await first.start('aged', {})
-    while ((await store.get(id))?.run.currentStep?.key !== 'after') await Bun.sleep(1)
+    await inStep(store, id, 'after')
     first.close()
     table.kill('first')
 
@@ -168,7 +168,7 @@ describe('a run', () => {
     const second = engine([definition], { ...common, locks: table.locksFor('second') })
     await second.ready
     const afterAttempt = async () => (await store.get(id))?.steps.find((step) => step.key === 'after')?.attempt
-    while ((await afterAttempt()) !== 2) await Bun.sleep(1)
+    await until(afterAttempt, (attempt) => attempt === 2, 'attempt 2 of after')
     expect(reads).toBe(1)
     second.close()
     table.kill('second')
@@ -176,7 +176,7 @@ describe('a run', () => {
     time += 200
     const third = engine([definition], { ...common, locks: table.locksFor('third') })
     await third.ready
-    while ((await afterAttempt()) !== 3) await Bun.sleep(1)
+    await until(afterAttempt, (attempt) => attempt === 3, 'attempt 3 of after')
     block.resolve()
     await first.settled()
     await second.settled()
@@ -200,7 +200,7 @@ describe('a run', () => {
     const common = { store, bus: null, writeRetryMs: noRetry, now: () => time }
     const first = engine([definition], { ...common, locks: table.locksFor('first') })
     const { id } = await first.start('aged', {})
-    while ((await store.get(id))?.run.currentStep?.key !== 'after') await Bun.sleep(1)
+    await inStep(store, id, 'after')
     first.close()
     table.kill('first')
     time += 500
@@ -266,7 +266,7 @@ describe('a run', () => {
       locks: table.locksFor('first'),
     })
     const { id } = await first.start('file', { file: new File(['bytes'], 'a.txt'), token: 'secret' })
-    while ((await store.get(id))?.run.status !== 'running') await Bun.sleep(1)
+    await until(() => store.get(id), (found) => found?.run.status === 'running', 'the run to be running')
     expect(JSON.stringify(await store.get(id))).not.toContain('secret')
     first.close()
     table.kill('first')
@@ -279,7 +279,7 @@ describe('a run', () => {
 })
 
 describe('onResume', () => {
-  const crashAfterStart = (body: RunDefinition['run']) => {
+  const resumable = (body: RunDefinition['run']) => {
     const store = memoryStore()
     const table = createLockTable()
     const definition = once('resumes', body)
@@ -290,7 +290,7 @@ describe('onResume', () => {
   async function orphan(definition: RunDefinition, store: RunStore, table: ReturnType<typeof createLockTable>) {
     const first = engine([definition], { store, locks: table.locksFor('first') })
     const { id } = await first.start(definition.kind, {})
-    while (!(await store.get(id))?.steps.some((step) => step.status === 'started')) await Bun.sleep(1)
+    await until(() => store.get(id), (found) => found?.steps.some((step) => step.status === 'started'), 'a started step')
     first.close()
     table.kill('first')
     return id
@@ -299,7 +299,7 @@ describe('onResume', () => {
   test("'stop' interrupts a step that was cut off", async () => {
     const never = deferred<never>()
     let attempts = 0
-    const { store, table, definition } = crashAfterStart(async (ctx) => {
+    const { store, table, definition } = resumable(async (ctx) => {
       await ctx.step('charge', { onResume: 'stop' }, () => {
         attempts += 1
         return never.promise
@@ -317,7 +317,7 @@ describe('onResume', () => {
     const never = deferred<never>()
     let attempts = 0
     let answer: 'unknown' | true = 'unknown'
-    const { store, table, definition } = crashAfterStart(async (ctx) =>
+    const { store, table, definition } = resumable(async (ctx) =>
       ctx.step(
         'send',
         {
@@ -350,7 +350,7 @@ describe('onResume', () => {
   test('a thrown reconcile fails the run and never repeats the effect', async () => {
     const never = deferred<never>()
     let attempts = 0
-    const { store, table, definition } = crashAfterStart(async (ctx) =>
+    const { store, table, definition } = resumable(async (ctx) =>
       ctx.step(
         'send',
         {
@@ -405,7 +405,7 @@ describe('onResume', () => {
 
   test('checkpoints survive into the next attempt', async () => {
     const never = deferred<never>()
-    const { store, table, definition } = crashAfterStart(async (ctx) =>
+    const { store, table, definition } = resumable(async (ctx) =>
       ctx.step(
         'send',
         {
@@ -421,7 +421,7 @@ describe('onResume', () => {
     )
     const first = engine([definition], { store, locks: table.locksFor('first') })
     const { id } = await first.start(definition.kind, {})
-    while (!(await store.get(id))?.steps[0]?.checkpoints.length) await Bun.sleep(1)
+    await until(() => store.get(id), (found) => found?.steps[0]?.checkpoints.length, 'a checkpoint')
     first.close()
     table.kill('first')
     const second = engine([definition], { store, locks: table.locksFor('second') })
@@ -553,7 +553,7 @@ describe('Stop', () => {
       }),
     ])
     const { id } = await runs.start('stops', {})
-    while ((await runs.get(id))?.run.currentStep?.key !== 'inflight') await Bun.sleep(1)
+    await inStep(runs, id, 'inflight')
     await runs.stop(id)
     expect((await runs.get(id))?.run.status).toBe('running')
     release.resolve()
@@ -575,7 +575,7 @@ describe('Stop', () => {
       ),
     ])
     const { id } = await runs.start('aborts', {})
-    while (!(await runs.get(id))?.run.currentStep) await Bun.sleep(1)
+    await inStep(runs, id)
     await runs.stop(id)
     await runs.settled()
     expect((await runs.get(id))?.run.status).toBe('stopped')
@@ -610,7 +610,7 @@ describe('Stop', () => {
     })
     const first = engine([definition], { store, locks: table.locksFor('first') })
     const { id } = await first.start('cleans-up', {})
-    while ((await store.get(id))?.run.currentStep?.key !== 'work') await Bun.sleep(1)
+    await inStep(store, id, 'work')
     await first.stop(id)
     expect((await store.get(id))?.run.stopRequestedAt).toBeNumber()
     first.close()
@@ -645,9 +645,9 @@ describe('Stop', () => {
     const owner = engine([definition], { store, locks: table.locksFor('owner'), bus: hub.bus() })
     const other = engine([definition], { store, locks: table.locksFor('other'), bus: hub.bus() })
     const { id } = await owner.start('cleans-up', {})
-    while ((await store.get(id))?.run.currentStep?.key !== 'work') await Bun.sleep(1)
+    await inStep(store, id, 'work')
     await other.stop(id)
-    while (!aborted) await Bun.sleep(1)
+    await until(() => aborted, Boolean, 'the abort')
     expect((await store.get(id))?.run.stopRequestedAt).toBeNumber()
     owner.close()
     other.close()
@@ -665,7 +665,7 @@ describe('Stop', () => {
     const owner = engine([definition], { store, locks: table.locksFor('owner'), bus: hub.bus() })
     const other = engine([definition], { store, locks: table.locksFor('other'), bus: hub.bus() })
     const { id } = await owner.start('stops', {})
-    while (!(await store.get(id))?.run.currentStep) await Bun.sleep(1)
+    await inStep(store, id)
     await other.stop(id)
     release.resolve()
     await owner.settled()
@@ -706,7 +706,7 @@ describe('tabs', () => {
     // Separate lock tables: the second engine gets in as a frozen tab's successor would.
     const first = engine([definition], { store, locks: createLockTable().locksFor('first') })
     const { id } = await first.start('stale', {})
-    while (!(await store.get(id))?.run.currentStep) await Bun.sleep(1)
+    await inStep(store, id)
 
     const found = (await store.get(id))!
     expect(await store.claim(id, found.run.claim)).toBe(true)
@@ -729,7 +729,7 @@ describe('tabs', () => {
     })
     const first = engine([definition], { store, locks: table.locksFor('first') })
     const { id } = await first.start('takeover', {})
-    while (!(await store.get(id))?.run.currentStep) await Bun.sleep(1)
+    await inStep(store, id)
 
     const second = engine([definition], { store, locks: table.locksFor('second') })
     await second.ready
@@ -1063,7 +1063,7 @@ describe('progress views', () => {
       if (steps !== undefined && seen.at(-1) !== steps) seen.push(steps)
     })
     ;({ id } = await runs.start('two', {}))
-    while (!seen.includes('a:started')) await Bun.sleep(1)
+    await until(() => seen, (states) => states.includes('a:started'), 'a subscriber to see a start')
     const getsBefore = calls.get
     release.resolve()
     await runs.settled()
@@ -1087,7 +1087,7 @@ describe('progress views', () => {
     ])
     const { id } = await runs.start('summary', {})
     const view = async () => (await runs.list()).find((run) => run.id === id)
-    while ((await view())?.steps?.[1]?.status !== 'started') await Bun.sleep(1)
+    await until(view, (run) => run?.steps?.[1]?.status === 'started', 'the second step on the view')
     const [a, b] = (await view())!.steps!
     expect(Object.keys(a!).sort()).toEqual(['attempt', 'finishedAt', 'key', 'startedAt', 'status'])
     expect(Object.keys(b!).sort()).toEqual(['attempt', 'key', 'startedAt', 'status'])
@@ -1133,7 +1133,7 @@ describe('progress views', () => {
     )
     const { id } = await runs.start('ordered', {})
     const view = () => runs.snapshot().find((run) => run.id === id)
-    while (view()?.steps?.[1]?.attempt !== 2) await Bun.sleep(1)
+    await until(view, (run) => run?.steps?.[1]?.attempt === 2, 'attempt 2 on the view')
     const steps = view()!.steps!
     expect(steps.map((step) => step.key)).toEqual(['first', 'flaky'])
     expect(steps[0]!.startedAt).toBeLessThan(steps[1]!.startedAt)
@@ -1161,7 +1161,7 @@ describe('progress views', () => {
     await reported.promise
     const mine = () => owner.snapshot().find((run) => run.id === id)
     const theirs = () => other.snapshot().find((run) => run.id === id)
-    while (theirs()?.steps?.[0]?.status !== 'started') await Bun.sleep(1)
+    await until(theirs, (run) => run?.steps?.[0]?.status === 'started', 'the other tab’s view of the step')
     expect(theirs()?.heldBy).toBe('other-tab')
     expect(theirs()?.progress).toBeUndefined()
     expect(mine()?.progress).toEqual({ done: 1 })
@@ -1182,7 +1182,7 @@ describe('scope.report', () => {
       [
         once('reports', async (ctx) => {
           await ctx.step('work', { onResume: 'repeat' }, async (step) => {
-            while (!runs.snapshot().find((run) => run.id === ctx.runId)?.steps?.length) await Bun.sleep(1)
+            await until(() => runs.snapshot().find((run) => run.id === ctx.runId), (run) => run?.steps?.length, 'the step on the view')
             const before = { heard, writes: calls.write, gets: calls.get, lists: calls.list }
             for (let i = 1; i <= 10; i += 1) step.report({ done: i, of: 10 })
             during = {
@@ -1202,7 +1202,7 @@ describe('scope.report', () => {
       heard += 1
     })
     const { id } = await runs.start('reports', {})
-    while (during.heard === 0) await Bun.sleep(1)
+    await until(() => during.heard, (heard) => heard !== 0, 'the reports to be counted')
     expect(during).toEqual({ heard: 10, writes: 0, gets: 0, lists: 0 })
     expect(progress).toEqual({ done: 10, of: 10 })
     release.resolve()
@@ -1304,14 +1304,18 @@ describe('scope.report', () => {
     const blocked = await runs.start('blocked', {})
     const reporting = await runs.start('reports', {})
     const view = (id: string) => runs.snapshot().find((run) => run.id === id)
-    while (view(blocked.id)?.steps?.length !== 1 || view(reporting.id)?.steps?.length !== 1) await Bun.sleep(1)
+    await until(
+      () => [view(blocked.id), view(reporting.id)],
+      (views) => views.every((run) => run?.steps?.length === 1),
+      'both runs to show their step',
+    )
     const before = view(blocked.id)!
     let after: unknown
     const unsubscribe = runs.subscribe(() => {
       if (view(reporting.id)?.progress === 'half') after = view(blocked.id)
     })
     release.resolve()
-    while (after === undefined) await Bun.sleep(1)
+    await until(() => after, (value) => value !== undefined, 'the view after the report')
     unsubscribe()
     expect(after).toBe(before)
     block.resolve()
@@ -1354,7 +1358,7 @@ describe('scope.report', () => {
     ])
     const { id } = await runs.start('stops', {})
     const view = () => runs.snapshot().find((run) => run.id === id)
-    while (view()?.progress !== 'going') await Bun.sleep(1)
+    await until(view, (run) => run?.progress === 'going', 'the report on the view')
     await runs.stop(id)
     release.resolve()
     await runs.settled()
@@ -1378,10 +1382,10 @@ describe('plan', () => {
     const release = deferred()
     const runs = engine([three((key) => (key === 'b' ? release.promise : undefined))])
     const { id } = await runs.start('planned', {})
-    while ((await runs.get(id))?.run.currentStep?.key !== 'b') await Bun.sleep(1)
+    await inStep(runs, id, 'b')
     const expected = [{ key: 'a', label: 'First' }, { key: 'b' }, { key: 'c' }]
     expect((await runs.get(id))?.run.plan).toEqual(expected)
-    while (runs.snapshot().find((run) => run.id === id)?.plan === undefined) await Bun.sleep(1)
+    await until(() => runs.snapshot().find((run) => run.id === id), (run) => run?.plan, 'the plan on the view')
     expect(runs.snapshot().find((run) => run.id === id)?.plan).toEqual(expected)
     release.resolve()
     await runs.settled()
@@ -1484,7 +1488,7 @@ describe('plan', () => {
     let hang = true
     const first = engine([uploads({ hang: () => hang })], { store, locks: table.locksFor('first') })
     const { id } = await first.start('branches', {})
-    while ((await store.get(id))?.run.currentStep?.key !== 'upload:x') await Bun.sleep(1)
+    await inStep(store, id, 'upload:x')
     first.close()
     table.kill('first')
     hang = false
@@ -1517,7 +1521,7 @@ describe('plan', () => {
       locks: table.locksFor('first'),
     })
     const { id } = await first.start('branches', {})
-    while ((await store.get(id))?.run.currentStep?.key !== 'list') await Bun.sleep(1)
+    await inStep(store, id, 'list')
     first.close()
     table.kill('first')
 

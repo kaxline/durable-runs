@@ -5,6 +5,7 @@ import { createRuns, defineRun } from '../src/engine'
 import { createLockTable } from '../src/locks'
 import { useRun, useRuns } from '../src/react'
 import { memoryStore } from '../src/stores/memory'
+import { until } from './fixtures'
 
 describe('react hooks', () => {
   test('read the snapshot, filtered, and subscribers hear about changes', async () => {
@@ -54,7 +55,7 @@ describe('react hooks', () => {
       locks: createLockTable().locksFor('tab'),
     })
     const { id } = await runs.start('reports', {})
-    while (!runs.snapshot().find((run) => run.id === id)?.progress) await Bun.sleep(1)
+    await until(() => runs.snapshot().find((run) => run.id === id), (run) => run?.progress, 'the report on the view')
 
     function Progress() {
       const run = useRun(runs, id)
