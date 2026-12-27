@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { after, describe, test } from 'node:test'
 import Database from 'better-sqlite3'
-import { defineRun } from '../dist/index.js'
+import { createRuns, defineRun } from '../dist/index.js'
 import { memoryStore } from '../dist/memory.js'
 import { sqliteStore } from '../dist/sqlite.js'
 import { crashMatrix, storeContract } from '../dist/testing.js'
@@ -91,6 +91,59 @@ for (const [name, makePair] of Object.entries(backends)) {
     })
   })
 }
+
+/** A `{ reconcile }` step on `createRuns`'s own locks and bus, whatever this Node release has. */
+async function reconcileOnDefaults() {
+  const events = []
+  let sent = 0
+  const runs = createRuns({
+    store: memoryStore(),
+    namespace: crypto.randomUUID(),
+    onEvent: (event) => events.push(event.type),
+    definitions: [
+      defineRun({
+        kind: 'sends',
+        version: 1,
+        run: (ctx) =>
+          ctx.step('send', { onResume: { reconcile: async () => ({ happened: false }) } }, () => {
+            sent += 1
+            return 'sent'
+          }),
+      }),
+    ],
+  })
+  const { id } = await runs.start('sends', {})
+  const run = await runs.wait(id)
+  await runs.settled()
+  runs.close()
+  return { run, sent, events }
+}
+
+test(
+  'a reconcile step completes with default options where Node has navigator.locks',
+  { skip: !globalThis.navigator?.locks },
+  async () => {
+    const { run, sent, events } = await reconcileOnDefaults()
+    assert.equal(run.status, 'completed')
+    assert.equal(sent, 1)
+    assert.ok(!events.includes('locks.unavailable'))
+  },
+)
+
+test('a reconcile step parks for locks with default options where Node has no navigator.locks', async () => {
+  const before = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', { value: {}, configurable: true })
+  try {
+    const { run, sent, events } = await reconcileOnDefaults()
+    assert.equal(run.status, 'waiting')
+    assert.equal(run.waitingFor, 'locks')
+    assert.equal(sent, 0)
+    assert.ok(events.includes('locks.unavailable'))
+  } finally {
+    if (before) Object.defineProperty(globalThis, 'navigator', before)
+    else delete globalThis.navigator
+  }
+})
 
 /** Starts the child host and resolves with its stdout lines as they come. */
 function host(mode, path) {

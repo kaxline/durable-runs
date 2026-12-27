@@ -171,6 +171,21 @@ export const storeContract: StoreCheck[] = [
     },
   },
   {
+    name: 'prune removes a pruned run’s blobs and keeps a live run’s',
+    run: async ({ a, b }) => {
+      const ended = runRow({ status: 'completed' })
+      const waiting = runRow({ status: 'waiting' })
+      for (const run of [ended, waiting]) {
+        await a.create(run)
+        await a.putBlob(run.id, 'blob', new Blob(['bytes']))
+      }
+      // Stores date blobs by the real clock, so the cutoff has to be past it.
+      await a.prune({ terminal: Date.now() + 1000, failed: Date.now() + 1000 })
+      assert((await b.getBlob(ended.id, 'blob')) === null, 'a pruned run’s blob goes')
+      assert((await b.getBlob(waiting.id, 'blob')) !== null, 'a live run’s blob stays, however old')
+    },
+  },
+  {
     name: 'prune removes blobs no run names, once older than the cutoff',
     run: async ({ a, b }) => {
       const orphan = crypto.randomUUID()

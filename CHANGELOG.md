@@ -10,6 +10,10 @@ journal format; each such change is listed here with what to do about it.
 - `list({ scope: undefined })` returned the runs of every scope. An undefined `scope` now means the
   current one, as leaving it out does. A `scope` with a value still replaces the current one.
 
+### Added
+
+- `storeContract` checks that `prune` removes a pruned run's blobs and keeps a live run's.
+
 ## 0.0.4
 
 ### Added
