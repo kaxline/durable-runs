@@ -308,8 +308,9 @@ export class Runs {
     return created
   }
 
+  /** The current scope's runs, newest first. A `scope` in the filter replaces the current one. */
   async list(filter: RunFilter = {}): Promise<RunView[]> {
-    const rows = await this.store.list({ scope: this.scope(), ...filter })
+    const rows = await this.store.list({ ...filter, scope: filter.scope ?? this.scope() })
     return this.withExecutions(await this.toViews(rows))
   }
 

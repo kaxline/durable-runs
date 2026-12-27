@@ -782,6 +782,18 @@ describe('tabs', () => {
     expect((await store.get(id))?.run.status).toBe('completed')
   })
 
+  test('list keeps to the current scope when the filter’s scope is undefined, and a named one replaces it', async () => {
+    let scope = 'one'
+    const runs = engine([once('scoped', async () => 1)], { scope: () => scope })
+    const { id } = await runs.start('scoped', {})
+    await runs.wait(id)
+    await runs.settled()
+
+    scope = 'two'
+    expect(await runs.list({ scope: undefined })).toEqual([])
+    expect((await runs.list({ scope: 'one' })).map((run) => run.id)).toEqual([id])
+  })
+
   test('without exclusive locks a reconcile step parks instead of starting', async () => {
     let attempts = 0
     const events: RunEvent[] = []

@@ -3,6 +3,13 @@
 Versions follow [semver](https://semver.org/). Before 1.0, a minor version may break the API or the
 journal format; each such change is listed here with what to do about it.
 
+## Unreleased
+
+### Fixed
+
+- `list({ scope: undefined })` returned the runs of every scope. An undefined `scope` now means the
+  current one, as leaving it out does. A `scope` with a value still replaces the current one.
+
 ## 0.0.4
 
 ### Added
